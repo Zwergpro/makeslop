@@ -84,12 +84,17 @@ container's network is set by `network_mode` / `networks` — see
 
 ### bg — background terminals
 
-From a registered project, run `id=$(makeslop bg run --name backend)` and then
-`makeslop bg attach backend` (or `makeslop bg attach "$id"`).
+From a registered project, launch the container and attach by its UUID only if launch succeeds:
+
+```sh
+id=$(makeslop bg run --name backend) && makeslop bg attach "$id"
+```
+
 The configured `shell` opens in zmx in the main project's workdir. Launch your agent from that
 shell. Press **Ctrl-\** with the default zmx bindings, or close the host terminal, to disconnect
-without ending the session. Attaching again returns to the same shell and whatever is running in it.
-Multiple attached clients share the same input and output.
+without ending the session. After a successful launch and detach, use `makeslop bg attach backend`
+to return to the same shell and whatever is running in it. Multiple attached clients share the
+same input and output.
 
 | Command | Behavior |
 |---|---|
