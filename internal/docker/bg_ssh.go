@@ -20,15 +20,21 @@ const (
 
 // sshStartupStderr retains only a prefix for startup diagnosis, including messages split across frames.
 type sshStartupStderr struct {
-	dst    io.Writer
-	prefix []byte
+	dst             io.Writer
+	prefix          []byte
+	endsWithNewline bool
 }
 
 func (w *sshStartupStderr) Write(p []byte) (int, error) {
-	n := min(len(p), sshStartupStderrLimit-len(w.prefix))
-	w.prefix = append(w.prefix, p[:n]...)
+	keep := min(len(p), sshStartupStderrLimit-len(w.prefix))
+	w.prefix = append(w.prefix, p[:keep]...)
 
-	return w.dst.Write(p)
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.endsWithNewline = p[n-1] == '\n'
+	}
+
+	return n, err
 }
 
 // SSHProxyBG relays an SSH connection to sshd in the verified running sandbox named by target.
@@ -86,8 +92,13 @@ func (d *Docker) SSHProxyBG(ctx context.Context, target string, stdin io.Reader,
 		return fmt.Errorf("%s: %w", sshdPathHint, err)
 	}
 
-	// The CLI maps ExitError to a status without printing it, so report the hint on stderr.
-	if _, writeErr := fmt.Fprintln(stderr, sshdPathHint); writeErr != nil {
+	// The CLI maps ExitError to a status without printing it, so report the hint on its own stderr line.
+	separator := ""
+	if !startupStderr.endsWithNewline {
+		separator = "\n"
+	}
+
+	if _, writeErr := fmt.Fprintf(stderr, "%smakeslop: %s\n", separator, sshdPathHint); writeErr != nil {
 		return errors.Join(err, fmt.Errorf("write sshd diagnostic: %w", writeErr))
 	}
 

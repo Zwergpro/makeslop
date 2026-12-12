@@ -301,6 +301,7 @@ func TestSSHProxyBGErrors(t *testing.T) {
 	t.Parallel()
 	const missing = `exec: "sshd": executable file not found in $PATH`
 	const hint = "background image must have sshd on PATH"
+	const hintLine = "makeslop: background image must have sshd on PATH\n"
 	startupErr := errors.New("OCI runtime exec failed: " + missing)
 	daemonErr := errors.New("daemon unavailable")
 
@@ -312,14 +313,21 @@ func TestSSHProxyBGErrors(t *testing.T) {
 		code                             int
 		wantErr                          error
 		wantHint                         bool
+		wantStderrSuffix                 string
 	}{
 		{name: "create failure", createErr: daemonErr, wantErr: daemonErr},
 		{name: "attach failure", attachErr: daemonErr, wantErr: daemonErr},
 		{name: "create missing sshd", createErr: startupErr, wantErr: startupErr, wantHint: true},
 		{name: "attach missing sshd", attachErr: startupErr, wantErr: startupErr, wantHint: true},
 		{
-			name: "split missing sshd on stderr", code: 127, wantHint: true,
-			stderr: []string{"OCI runtime exec failed: " + missing[:22], missing[22:] + "\n"},
+			name: "split missing sshd on stderr with newline", code: 127, wantHint: true,
+			stderr:           []string{"OCI runtime exec failed: " + missing[:22], missing[22:] + "\n"},
+			wantStderrSuffix: hintLine,
+		},
+		{
+			name: "split missing sshd on stderr without newline", code: 127, wantHint: true,
+			stderr:           []string{"OCI runtime exec failed: " + missing[:22], missing[22:]},
+			wantStderrSuffix: "\n" + hintLine,
 		},
 		{name: "missing sshd in daemon system frame", systemErr: startupErr.Error(), wantHint: true},
 		{name: "missing sshd without an exit code", stderr: []string{missing + "\n"}, wantHint: true},
@@ -386,11 +394,11 @@ func TestSSHProxyBGErrors(t *testing.T) {
 				t.Fatalf("exec exit inspections: %v", f.exitInspects)
 			}
 
-			wantStderr := strings.Join(tt.stderr, "")
-			if tt.wantHint && tt.code != 0 {
-				wantStderr += hint + "\n"
+			if strings.HasPrefix(err.Error(), "makeslop: ") {
+				t.Fatalf("returned error must not include the CLI prefix: %v", err)
 			}
 
+			wantStderr := strings.Join(tt.stderr, "") + tt.wantStderrSuffix
 			if stderr.String() != wantStderr {
 				t.Fatalf("stderr = %q, want %q", &stderr, wantStderr)
 			}
