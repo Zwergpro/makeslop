@@ -101,6 +101,8 @@ func TestRelaySSHShutdown(t *testing.T) {
 		testRelaySSHIdleInput(t, true)
 	})
 
+	t.Run("cancellation with backpressured inherited stdout", testRelaySSHBackpressuredOutput)
+
 	inputErr := errors.New("input failed")
 	outputErr := errors.New("output failed")
 
@@ -249,6 +251,90 @@ func testRelaySSHIdleInput(t *testing.T, cancelRelay bool) {
 		if strings.Contains(stack, relayLabel+`":"`+t.Name()) && strings.Contains(stack, "relaySSH") {
 			t.Fatalf("relay left a goroutine running:\n%s", stack)
 		}
+	}
+}
+
+func testRelaySSHBackpressuredOutput(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+	deadline, stream, peer := newSSHTestStream(t)
+	ctx, cancel := context.WithCancel(deadline)
+	defer cancel()
+
+	// Use a blocking pipe as inherited stdout, not an os.Pipe with deadlines.
+	var fds [2]int
+	if err := unix.Pipe(fds[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := os.NewFile(uintptr(fds[0]), "stdout-reader")
+	stdout := os.NewFile(uintptr(fds[1]), "inherited-stdout")
+	defer func() {
+		reader.Close() // Unblock a broken relay before closing the write side.
+		stdout.Close()
+	}()
+
+	flags, err := unix.FcntlInt(stdout.Fd(), unix.F_GETFL, 0)
+	if err != nil || flags&unix.O_NONBLOCK != 0 {
+		t.Fatalf("expected blocking stdout: flags=%#x, err=%v", flags, err)
+	}
+
+	result := make(chan error, 1)
+
+	go func() {
+		result <- relaySSH(ctx, stream, strings.NewReader(""), stdout, io.Discard)
+	}()
+
+	// The frame is larger than a pipe buffer. After the peer writes the frame
+	// and the pipe becomes readable, keep its reader open without draining it.
+	payload := bytes.Repeat([]byte{0x00, 0x7f, 0xff, 0x81, 0xfe}, 1<<19)
+	if _, err := peer.Write(sshDockerFrame(stdcopy.Stdout, payload)); err != nil {
+		t.Fatal(err)
+	}
+
+	until, _ := deadline.Deadline()
+	poll := []unix.PollFd{{Fd: int32(reader.Fd()), Events: unix.POLLIN}}
+
+	for {
+		remaining := time.Until(until)
+		if remaining <= 0 {
+			t.Fatal("relay did not write to stdout before deadline")
+		}
+
+		_, err := unix.Poll(poll, int(remaining.Milliseconds()))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+
+		if err != nil || poll[0].Revents&unix.POLLIN == 0 {
+			t.Fatalf("stdout did not become readable: events=%#x, err=%v", poll[0].Revents, err)
+		}
+
+		break
+	}
+
+	cancel()
+	cancelErr := awaitSSHRelay(t, deadline, result)
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatal(cancelErr)
+	}
+
+	gotFlags, err := unix.FcntlInt(stdout.Fd(), unix.F_GETFL, 0)
+	if err != nil || gotFlags != flags {
+		t.Fatalf("relay changed stdout: flags=%#x, want %#x, err=%v", gotFlags, flags, err)
+	}
+
+	if err := stdout.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	forwarded, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(forwarded) == 0 || len(forwarded) >= len(payload) || !bytes.HasPrefix(payload, forwarded) {
+		t.Fatalf("stdout did not contain an unaltered partial frame: %d bytes", len(forwarded))
 	}
 }
 
