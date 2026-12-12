@@ -3,14 +3,17 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Zwergpro/makeslop/internal/config"
 	"github.com/Zwergpro/makeslop/internal/docker"
 )
 
-func TestBGListSelection(t *testing.T) {
+func bgListTestRows() []docker.BGContainer {
 	const (
 		a = "018009ac-5fec-4c37-891a-244c91beda77"
 		b = "018009ac-5fec-4c37-891a-244c91beda78"
@@ -18,25 +21,30 @@ func TestBGListSelection(t *testing.T) {
 		d = "a4503e67-d64c-4c13-bbd0-fbad7f52182b"
 	)
 
-	rows := []docker.BGContainer{
+	return []docker.BGContainer{
 		{UUID: a, Name: "web-old", Project: "demo", State: "exited", Image: "dev:old"},
 		{UUID: b, ID: "daemon", Name: "api", Project: "other", State: "running", Image: "dev:latest"},
 		{UUID: c, Name: "api-dev", Project: "demo", State: "running", Image: "dev:latest"},
 		{UUID: d, Project: "demo", State: "running", Image: "dev:latest"},
 	}
+}
 
-	check := func(t *testing.T, rows []docker.BGContainer, args []string, want string) {
-		t.Helper()
-		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false), rows: rows}
-		deps := dockerDeps{api: p}
-		out, stderr, err := runCmdWithDeps(t, t.TempDir(), deps, args...)
-		if err != nil || stderr != "" || out != want || !slices.Equal(p.calls, []string{"ls"}) {
-			t.Fatalf(
-				"%v: stdout=%q, want %q; stderr=%q; err=%v; Docker calls=%v",
-				args, out, want, stderr, err, p.calls,
-			)
-		}
+func assertBGList(t *testing.T, baseDir string, rows []docker.BGContainer, args []string, want string) {
+	t.Helper()
+	p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false), rows: rows}
+	deps := dockerDeps{api: p}
+	out, stderr, err := runCmdWithDeps(t, baseDir, deps, args...)
+	if err != nil || stderr != "" || out != want || !slices.Equal(p.calls, []string{"ls"}) {
+		t.Fatalf(
+			"%v: stdout=%q, want %q; stderr=%q; err=%v; Docker calls=%v",
+			args, out, want, stderr, err, p.calls,
+		)
 	}
+}
+
+func TestBGListSelection(t *testing.T) {
+	rows := bgListTestRows()
+	a, b, c, d := rows[0].UUID, rows[1].UUID, rows[2].UUID, rows[3].UUID
 
 	for _, tt := range []struct{ name, args, want string }{
 		{name: "default running", args: "-q", want: b + "\n" + c + "\n" + d + "\n"},
@@ -65,7 +73,7 @@ func TestBGListSelection(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			check(t, rows, append([]string{"bg", "ls"}, strings.Fields(tt.args)...), tt.want)
+			assertBGList(t, t.TempDir(), rows, strings.Fields("bg ls "+tt.args), tt.want)
 		})
 	}
 
@@ -74,7 +82,8 @@ func TestBGListSelection(t *testing.T) {
 			docker.BGContainer{UUID: "afc74530-328e-42d2-a0dc-d31ca2e0d33a", Project: "x", State: "running"},
 			docker.BGContainer{UUID: "afc74530-328e-42d2-a0dc-d31ca2e0d33b", Project: "x,y=z", State: "running"},
 		)
-		check(t, rows, strings.Fields("bg ls -q -f project=x,y=z"), "afc74530-328e-42d2-a0dc-d31ca2e0d33b\n")
+		args := strings.Fields("bg ls -q -f project=x,y=z")
+		assertBGList(t, t.TempDir(), rows, args, "afc74530-328e-42d2-a0dc-d31ca2e0d33b\n")
 	})
 
 	t.Run("valid statuses", func(t *testing.T) {
@@ -86,12 +95,12 @@ func TestBGListSelection(t *testing.T) {
 				}
 
 				rows := []docker.BGContainer{{UUID: a, State: state}, {UUID: b, State: other}}
-				check(t, rows, []string{"bg", "ls", "-q", "--status", state}, a+"\n")
+				assertBGList(t, t.TempDir(), rows, []string{"bg", "ls", "-q", "--status", state}, a+"\n")
 			})
 		}
 	})
 
-	const wantTable = "UUID                                  NAME     PROJECT  STATE    IMAGE\n" +
+	wantTable := "UUID                                  NAME     PROJECT  STATE    IMAGE\n" +
 		b + "  api      other    running  dev:latest\n" +
 		c + "  api-dev  demo     running  dev:latest\n" +
 		d + "  -        demo     running  dev:latest\n"
@@ -102,7 +111,104 @@ func TestBGListSelection(t *testing.T) {
 		{name: "global quiet after command", args: "bg ls --quiet"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			check(t, rows, strings.Fields(tt.args), wantTable)
+			assertBGList(t, t.TempDir(), rows, strings.Fields(tt.args), wantTable)
+		})
+	}
+}
+
+func TestBGListCurrent(t *testing.T) {
+	baseDir := t.TempDir()
+	parent := evalSymlinks(t, t.TempDir())
+	nested := filepath.Join(parent, "nested")
+	subdir := filepath.Join(nested, "subdir")
+	writeFile(t, filepath.Join(nested, ".makeslop.yaml"), "networks: [")
+	writeFile(t, filepath.Join(subdir, ".makeslop.yaml"), "networks: [")
+
+	settings := &config.Settings{
+		Workspaces: map[string]config.Workspace{
+			parent: {Name: "other"},
+			nested: {Name: "demo"},
+		},
+	}
+	if err := config.Save(baseDir, settings); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+
+	link := filepath.Join(parent, "linked-subdir")
+	if err := os.Symlink(subdir, link); err != nil {
+		t.Fatalf("symlink subdirectory: %v", err)
+	}
+
+	rows := bgListTestRows()
+	a, c, d := rows[0].UUID, rows[2].UUID, rows[3].UUID
+
+	for _, loc := range []struct{ name, path string }{
+		{name: "nested subdirectory", path: subdir},
+		{name: "symlink within parent workspace", path: link},
+	} {
+		t.Run(loc.name, func(t *testing.T) {
+			t.Chdir(loc.path)
+
+			for _, tt := range []struct{ name, args, want string }{
+				{name: "running only", args: "--current -q", want: c + "\n" + d + "\n"},
+				{name: "latest across states", args: "--current -lq", want: a + "\n"},
+				{name: "conflicting project filter", args: "--current -q -f project=other", want: ""},
+				{
+					name: "scope intersects project filters",
+					args: "--current -q -f project=other -f project=demo",
+					want: c + "\n" + d + "\n",
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					assertBGList(t, baseDir, rows, strings.Fields("bg ls "+tt.args), tt.want)
+				})
+			}
+		})
+	}
+}
+
+func TestBGListCurrentErrors(t *testing.T) {
+	rows := bgListTestRows()
+	c, d := rows[2].UUID, rows[3].UUID
+
+	for _, tt := range []struct {
+		name  string
+		setup func(t *testing.T, baseDir, pwd string)
+	}{
+		{name: "unregistered directory"},
+		{
+			name: "malformed settings",
+			setup: func(t *testing.T, baseDir, _ string) {
+				writeFile(t, filepath.Join(baseDir, config.SettingsFile), "{not json")
+			},
+		},
+		{
+			name: "empty registered project name",
+			setup: func(t *testing.T, baseDir, pwd string) {
+				settings := &config.Settings{Workspaces: map[string]config.Workspace{pwd: {}}}
+				if err := config.Save(baseDir, settings); err != nil {
+					t.Fatalf("seed settings: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			pwd := evalSymlinks(t, t.TempDir())
+			t.Chdir(pwd)
+			if tt.setup != nil {
+				tt.setup(t, baseDir, pwd)
+			}
+
+			p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false), rows: rows}
+			deps := dockerDeps{api: p}
+			var out, stderr bytes.Buffer
+			code := runWithExitCodeAndDeps(baseDir, &out, &stderr, deps, []string{"bg", "ls", "--current"})
+			if code == 0 || stderr.Len() == 0 || out.Len() != 0 || len(p.calls) != 0 {
+				t.Fatalf("code=%d stdout=%q stderr=%q Docker calls=%v", code, &out, &stderr, p.calls)
+			}
+
+			assertBGList(t, baseDir, rows, []string{"bg", "ls", "-q", "-f", "project=demo"}, c+"\n"+d+"\n")
 		})
 	}
 }

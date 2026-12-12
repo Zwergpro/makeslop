@@ -108,8 +108,9 @@ same input and output.
 | `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
 | `bg remove <uuid\|name>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
 
-`bg ls` shows `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE` across all projects, using `-` for
-an unnamed container. It sorts by creation time (newest first), then by UUID (ascending) for ties.
+By default, `bg ls` shows `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE` across all projects.
+It uses `-` for unnamed containers and sorts newest by creation time first, then by UUID
+(ascending) for ties.
 Use `bg ls -a` (`--all`) for the previous all-states listing, or `bg ls -aq` to print only full
 UUIDs, one per line. `-q` (`--ids`) changes the output; global `--quiet` does not change stdout.
 
@@ -126,6 +127,13 @@ with AND. `name` matches an alias substring (unnamed containers never match); `p
 an exact project label; `status` selects a state; `image` matches an exact image reference; `id`
 matches the full makeslop UUID or a prefix of it, never a Docker ID. All matching rows are
 eligible, even if a UUID prefix matches more than one container.
+
+`bg ls --current` resolves symlinks in the working directory and uses the nearest registered
+workspace. A container's project label must exactly match that workspace's registered name, in
+addition to any `-f project=...` filters. This matches labels only; it does not verify ownership.
+The command fails outside a registered workspace, if that workspace has no name, or if settings
+cannot be loaded. Without `--current`, listing does not read workspace settings, even with a
+`project` filter.
 
 An alias must be 1–60 lowercase ASCII letters, digits, or hyphens and must start and end with a
 letter or digit. Explicitly empty and UUID-shaped names are invalid. An alias belongs to one

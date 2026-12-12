@@ -8,18 +8,20 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Zwergpro/makeslop/internal/config"
 	"github.com/Zwergpro/makeslop/internal/docker"
 	"github.com/Zwergpro/makeslop/internal/workspace"
 )
 
 type bgListQuery struct {
-	filters map[string][]string
-	limit   int // Zero means unlimited.
+	filters        map[string][]string
+	limit          int // Zero means unlimited.
+	currentProject string
 }
 
 func newBGListCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.Command {
 	var (
-		all, latest          bool
+		all, latest, current bool
 		last                 int
 		filterArgs, statuses []string
 		output               bgListOutput
@@ -30,6 +32,7 @@ func newBGListCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *co
 		Short: "List running background containers (use -a to include stopped containers)",
 		Long: `List running background containers across all projects, newest first.
 Use -a for all states, or -aq to print their full UUIDs only. Global --quiet does not change stdout.
+Use --current to restrict matches to the current registered workspace's project label.
 
 An explicit status selection narrows results even with -a. Without a status selection,
 -a, -l, or -n includes all states. Limits apply after filtering; -l and -n cannot be combined.
@@ -59,6 +62,17 @@ Valid states: created, running, paused, restarting, removing, exited, dead.`,
 				filters["status"] = []string{"running"}
 			}
 
+			query := bgListQuery{filters: filters, limit: limit}
+
+			if current {
+				project, err := currentBGProject(ws, baseDir)
+				if err != nil {
+					return fmt.Errorf("--current: %w", err)
+				}
+
+				query.currentProject = project
+			}
+
 			ctx, cancel := docker.WithPreflightTimeout(cmd.Context())
 			defer cancel()
 
@@ -67,14 +81,13 @@ Valid states: created, running, paused, restarting, removing, exited, dead.`,
 				return err
 			}
 
-			query := bgListQuery{filters: filters, limit: limit}
-
 			return writeBGList(cmd.OutOrStdout(), selectBGRows(rows, query), output)
 		},
 	}
 
 	flags := cmd.Flags()
 	flags.BoolVarP(&all, "all", "a", false, "include all states unless a status filter is given")
+	flags.BoolVar(&current, "current", false, "restrict to the current registered workspace's project label")
 	flags.BoolVarP(&output.ids, "ids", "q", false, "print only full makeslop UUIDs")
 	flags.BoolVarP(&latest, "latest", "l", false, "list only the newest match")
 	flags.IntVarP(&last, "last", "n", 0, "list at most this many newest matches (positive integer)")
@@ -119,11 +132,36 @@ func parseBGFilters(filterArgs, statuses []string) (map[string][]string, error) 
 	return filters, nil
 }
 
+func currentBGProject(ws *workspace.Workspaces, baseDir string) (string, error) {
+	pwd, err := resolvePwd()
+	if err != nil {
+		return "", err
+	}
+
+	settings, err := config.Load(baseDir)
+	if err != nil {
+		return "", err
+	}
+
+	matchedRoot, _, err := ws.Lookup(settings, pwd)
+	if err != nil {
+		return "", fmt.Errorf("look up workspace for %q: %w", pwd, err)
+	}
+
+	project := settings.Workspaces[matchedRoot].Name
+	if project == "" {
+		return "", fmt.Errorf("registered workspace at %q has an empty name", matchedRoot)
+	}
+
+	return project, nil
+}
+
 func selectBGRows(rows []docker.BGContainer, query bgListQuery) []docker.BGContainer {
 	matches := []docker.BGContainer{}
 
 	for _, row := range rows {
-		if !matchesBGFilters(row, query.filters) {
+		outsideScope := query.currentProject != "" && row.Project != query.currentProject
+		if outsideScope || !matchesBGFilters(row, query.filters) {
 			continue
 		}
 
