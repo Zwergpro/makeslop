@@ -3,17 +3,20 @@ package docker
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"uuid"
 
 	"github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	moby "github.com/moby/moby/client"
 )
 
 const (
 	bgPrefix       = "makeslop-"
 	bgUUIDLabel    = "io.makeslop.bg.uuid"
+	bgNameLabel    = "io.makeslop.bg.name"
 	bgProjectLabel = "io.makeslop.bg.project"
 	bgShellLabel   = "io.makeslop.bg.shell"
 )
@@ -30,14 +33,26 @@ func validBGUUID(s string) bool {
 	return isV4 && s == u.String()
 }
 
+var bgNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,58}[a-z0-9])?$`)
+
+func validBGName(name string) bool {
+	if !bgNamePattern.MatchString(name) {
+		return false
+	}
+
+	_, err := uuid.Parse(name)
+
+	return err != nil
+}
+
 // BGContainer describes a background container discovered on the selected daemon.
 // ID is the internal daemon ID, not the public UUID used by the CLI.
 type BGContainer struct {
-	UUID, ID, Project, State, Image, Shell, Workdir string
-	Created                                         int64
-	user                                            string
-	running                                         bool
-	stopped                                         bool
+	UUID, ID, Name, Project, State, Image, Shell, Workdir string
+	Created                                               int64
+	user                                                  string
+	running                                               bool
+	stopped                                               bool
 }
 
 func bgIdentity(name string, labels map[string]string) (string, bool) {
@@ -46,10 +61,66 @@ func bgIdentity(name string, labels map[string]string) (string, bool) {
 	return uuid, ok && validBGUUID(uuid) && labels[bgUUIDLabel] == uuid
 }
 
+func bgSummary(item container.Summary) BGContainer {
+	for _, name := range item.Names {
+		if uuid, ok := bgIdentity(name, item.Labels); ok {
+			return BGContainer{
+				UUID:    uuid,
+				ID:      item.ID,
+				Name:    item.Labels[bgNameLabel],
+				Project: item.Labels[bgProjectLabel],
+				Image:   item.Image,
+				State:   string(item.State),
+				Created: item.Created,
+			}
+		}
+	}
+
+	return BGContainer{}
+}
+
+// findBGName discovers candidates only; an action requires a verified inspection.
+func (d *Docker) findBGName(ctx context.Context, name string) (BGContainer, error) {
+	listCtx, cancel := WithPreflightTimeout(ctx)
+	defer cancel()
+
+	reply, err := d.client.ContainerList(
+		listCtx,
+		moby.ContainerListOptions{All: true, Filters: moby.Filters{}.Add("label", bgNameLabel+"="+name)},
+	)
+	if err != nil {
+		return BGContainer{}, fmt.Errorf("list background containers named %q: %w", name, err)
+	}
+
+	var match BGContainer
+
+	for _, item := range reply.Items {
+		if item.Labels[bgNameLabel] != name {
+			continue
+		}
+
+		row := bgSummary(item)
+		if row.ID == "" {
+			return BGContainer{}, fmt.Errorf("invalid container identity for background name %q", name)
+		}
+
+		if match.ID != "" {
+			return BGContainer{}, fmt.Errorf("background name %q is ambiguous", name)
+		}
+
+		match = row
+	}
+
+	return match, nil
+}
+
 // ListBG returns managed containers in newest-first order, including stopped ones.
 func (d *Docker) ListBG(ctx context.Context) ([]BGContainer, error) {
+	listCtx, cancel := WithPreflightTimeout(ctx)
+	defer cancel()
+
 	reply, err := d.client.ContainerList(
-		ctx,
+		listCtx,
 		moby.ContainerListOptions{All: true, Filters: moby.Filters{}.Add("name", "^/"+bgPrefix)},
 	)
 	if err != nil {
@@ -59,25 +130,8 @@ func (d *Docker) ListBG(ctx context.Context) ([]BGContainer, error) {
 	var rows []BGContainer
 
 	for _, item := range reply.Items {
-		for _, name := range item.Names {
-			uuid, ok := bgIdentity(name, item.Labels)
-			if !ok {
-				continue
-			}
-
-			rows = append(
-				rows,
-				BGContainer{
-					UUID:    uuid,
-					ID:      item.ID,
-					Project: item.Labels[bgProjectLabel],
-					Image:   item.Image,
-					State:   string(item.State),
-					Created: item.Created,
-				},
-			)
-
-			break
+		if row := bgSummary(item); row.UUID != "" {
+			rows = append(rows, row)
 		}
 	}
 
@@ -92,15 +146,42 @@ func (d *Docker) ListBG(ctx context.Context) ([]BGContainer, error) {
 	return rows, nil
 }
 
-func (d *Docker) lookupBG(ctx context.Context, uuid string) (BGContainer, error) {
-	if !validBGUUID(uuid) {
-		return BGContainer{}, fmt.Errorf("expected a full background UUID")
+func (d *Docker) lookupBG(ctx context.Context, target string) (BGContainer, error) {
+	if validBGUUID(target) {
+		return d.inspectBG(ctx, target)
 	}
 
+	if !validBGName(target) {
+		return BGContainer{}, fmt.Errorf("expected a full background UUID or valid alias")
+	}
+
+	match, err := d.findBGName(ctx, target)
+	if err != nil {
+		return BGContainer{}, err
+	}
+
+	if match.ID == "" {
+		return BGContainer{}, fmt.Errorf("background container named %q not found", target)
+	}
+
+	row, err := d.inspectBG(ctx, match.UUID)
+	if err != nil {
+		return BGContainer{}, err
+	}
+
+	if row.ID != match.ID || row.Name != match.Name {
+		return BGContainer{}, fmt.Errorf("background container named %q changed identity", target)
+	}
+
+	return row, nil
+}
+
+func (d *Docker) inspectBG(ctx context.Context, uuid string) (BGContainer, error) {
 	name := bgPrefix + uuid
-	lookupCtx, cancel := WithPreflightTimeout(ctx)
+	inspectCtx, cancel := WithPreflightTimeout(ctx)
 	defer cancel()
-	reply, err := d.client.ContainerInspect(lookupCtx, name, moby.ContainerInspectOptions{})
+
+	reply, err := d.client.ContainerInspect(inspectCtx, name, moby.ContainerInspectOptions{})
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return BGContainer{}, fmt.Errorf("background container %s not found", uuid)
@@ -115,6 +196,7 @@ func (d *Docker) lookupBG(ctx context.Context, uuid string) (BGContainer, error)
 			row := BGContainer{
 				UUID:    uuid,
 				ID:      c.ID,
+				Name:    c.Config.Labels[bgNameLabel],
 				Project: c.Config.Labels[bgProjectLabel],
 				Image:   c.Config.Image,
 				Shell:   c.Config.Labels[bgShellLabel],
