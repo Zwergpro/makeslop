@@ -10,10 +10,10 @@ commands resolve targets, or any container's state.
 
 ## Approaches and decisions
 
-- **Docker-first (chosen):** `bg ls`, `bg ps`, and `bg list` are interchangeable and show running
-  containers by default. **Breaking change:** use `bg ls -a` to get the previous all-states listing.
-  Keeping all states by default would preserve scripts but surprise Docker users. Giving only `ps`
-  a different default would make the names unreliable substitutes for one another.
+- **Command (chosen):** keep `bg ls` as the only listing command. Do not add command aliases.
+- **Docker-first default (chosen):** show running containers only. Keeping all states by default
+  would preserve scripts but surprise Docker users. **Breaking change:** use `bg ls -a` to get
+  the previous all-states listing.
 - **UUID output (chosen):** use `-q, --ids`, not Docker's `--quiet`. The global `--quiet` still
   suppresses notices, never changes stdout, and never hides errors, regardless of flag position.
 - **Selection (proposed):** filter in the CLI after `Docker.ListBG` verifies container identity and
@@ -25,16 +25,16 @@ The remaining behavior below is proposed for review.
 
 ## Command and examples
 
-All three names accept the same flags and no positional arguments. By default, list managed
-containers from every project on the selected daemon, even outside a registered workspace.
+`makeslop bg ls [OPTIONS]` accepts no positional arguments. By default, list managed containers
+from every project on the selected daemon, even outside a registered workspace.
 
 ```sh
 makeslop bg ls                                      # Running containers
-makeslop bg ps -a                                   # All states, including stopped
-makeslop bg list -aq                                # Full UUIDs in all states
-makeslop bg ps --current --status exited -l         # Newest exited container in this project
+makeslop bg ls -a                                   # All states, including stopped
+makeslop bg ls -aq                                  # Full UUIDs in all states
+makeslop bg ls --current --status exited -l         # Newest exited container in this project
 makeslop bg ls -f name=api -f name=web -f project=demo
-makeslop bg ps -n 3 --format json                   # Three newest, regardless of state
+makeslop bg ls -n 3 --format json                   # Three newest, regardless of state
 makeslop bg ls --format '{{.UUID}} {{.Name}}'
 ```
 
@@ -110,7 +110,7 @@ decoded. Templates receive the same data fields, not the underlying Docker objec
 - Invalid input or an operational error exits nonzero with a diagnostic on stderr. A valid query
   with no matches succeeds. Do not mix notices or errors into stdout.
 - In CLI tests, use a newer exited row, an older running row, and rows from another project. Check
-  all aliases, `-aq`, `--quiet` before and after the command, state precedence, repeated filters,
+  `-aq`, `--quiet` before and after the command, state precedence, repeated filters,
   limits after filtering, and each output mode with named, unnamed, and empty results.
 - Exercise `--current` from a subdirectory and a symlink, conflicting project filters, an
   unregistered directory, and invalid settings. Keep the existing settings-independent listing test;
