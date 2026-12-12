@@ -28,6 +28,20 @@ func (d *Docker) AttachBG(ctx context.Context, uuid string) error {
 	return d.execBG(ctx, uuid, nil, true)
 }
 
+// AttachResolvedBG connects to the zmx terminal without resolving the original target again.
+func (d *Docker) AttachResolvedBG(ctx context.Context, c BGContainer) error {
+	if err := d.CheckTTY(); err != nil {
+		return err
+	}
+
+	c, err := d.recheckBG(ctx, c)
+	if err != nil {
+		return err
+	}
+
+	return d.execBGContainer(ctx, c, c.UUID, nil, true)
+}
+
 // ExecBG runs an independent interactive process, defaulting to the configured shell.
 func (d *Docker) ExecBG(ctx context.Context, uuid string, argv []string) error {
 	return d.execBG(ctx, uuid, argv, false)
@@ -43,8 +57,12 @@ func (d *Docker) execBG(ctx context.Context, uuid string, argv []string, attach 
 		return err
 	}
 
+	return d.execBGContainer(ctx, c, uuid, argv, attach)
+}
+
+func (d *Docker) execBGContainer(ctx context.Context, c BGContainer, target string, argv []string, attach bool) error {
 	if c.stopped {
-		return fmt.Errorf("session stopped; use 'makeslop bg start %s'", uuid)
+		return fmt.Errorf("session stopped; use 'makeslop bg start %s'", target)
 	}
 
 	if !c.running {
@@ -55,7 +73,7 @@ func (d *Docker) execBG(ctx context.Context, uuid string, argv []string, attach 
 
 	if attach || len(argv) == 0 {
 		if c.Shell == "" {
-			return fmt.Errorf("background container %s has no configured shell metadata", uuid)
+			return fmt.Errorf("background container %s has no configured shell metadata", target)
 		}
 
 		argv = []string{c.Shell}
@@ -66,11 +84,7 @@ func (d *Docker) execBG(ctx context.Context, uuid string, argv []string, attach 
 		env = bgZMXEnv
 	}
 
-	if err := d.runExecTTY(ctx, c, argv, env); err != nil {
-		return err
-	}
-
-	return nil
+	return d.runExecTTY(ctx, c, argv, env)
 }
 
 func (d *Docker) runExecTTY(ctx context.Context, c BGContainer, argv, env []string) error {

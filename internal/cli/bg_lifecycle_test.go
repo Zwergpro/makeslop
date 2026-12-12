@@ -199,3 +199,120 @@ func TestBGLifecycleBatch(t *testing.T) {
 		}
 	})
 }
+
+func TestBGLifecycleAttach(t *testing.T) {
+	base := t.TempDir()
+	backend := docker.BGContainer{ID: "a", UUID: bgTestUUID, Name: "backend", Project: "demo"}
+	newProbe := func() *bgLifecycleAttachProbe {
+		return &bgLifecycleAttachProbe{bgCLIProbe: &bgCLIProbe{
+			fakeDocker: newFakeDocker(0, false),
+			resolved:   map[string]docker.BGContainer{"backend": backend, bgTestUUID: backend},
+		}}
+	}
+
+	for _, binding := range []struct{ verb, flag string }{{"start", "-a"}, {"restart", "--attach"}} {
+		verb, flag := binding.verb, binding.flag
+		t.Run(verb, func(t *testing.T) {
+			for _, tt := range []struct {
+				name                         string
+				ttyErr, actionErr, attachErr error
+				extraArg, diagnostic         string
+				trace                        []string
+				code                         int
+			}{
+				{
+					name: "success", trace: []string{"tty", "resolve:backend", verb + ":a", "attach:a"},
+				},
+				{
+					name: "no TTY", ttyErr: docker.ErrNoTTY, code: 1, diagnostic: "run in an interactive terminal",
+					trace: []string{"tty"},
+				},
+				{
+					name: "duplicate target", extraArg: bgTestUUID, code: 1,
+					diagnostic: "--attach requires exactly one target",
+				},
+				{
+					name: "readiness failed", actionErr: errors.New("session not ready"), code: 1,
+					diagnostic: bgTestUUID + ": session not ready",
+					trace:      []string{"tty", "resolve:backend", verb + ":a"},
+				},
+				{
+					name: "attach failed", attachErr: docker.ErrNoTTY, code: 1,
+					diagnostic: bgTestUUID + ": " + docker.ErrNoTTY.Error() + " — run in an interactive terminal",
+					trace:      []string{"tty", "resolve:backend", verb + ":a", "attach:a"},
+				},
+				{
+					name: "terminal exit failure", attachErr: &docker.ExitError{Code: 23}, code: 23,
+					diagnostic: bgTestUUID + ": container exited with code 23",
+					trace:      []string{"tty", "resolve:backend", verb + ":a", "attach:a"},
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					p := newProbe()
+					p.ttyErr, p.errorAttach = tt.ttyErr, tt.attachErr
+					p.onLifecycleAction = func(context.Context, string) error { return tt.actionErr }
+
+					args := []string{"bg", "--quiet", verb, flag, "backend"}
+
+					if tt.extraArg != "" {
+						args = append(args, tt.extraArg)
+					}
+
+					var out, stderr bytes.Buffer
+					code := runWithExitCodeAndDeps(base, &out, &stderr, dockerDeps{api: p}, args)
+					trace := p.lifecycleTrace
+
+					if code != tt.code || !slices.Equal(trace, tt.trace) || out.Len() != 0 {
+						t.Fatalf("exit %d, trace %v, stdout %q, stderr %q", code, trace, out.String(), stderr.String())
+					}
+
+					if tt.diagnostic == "" {
+						if stderr.Len() != 0 || p.attached != backend {
+							t.Fatalf("exit %d, stderr %q, attached %+v", code, stderr.String(), p.attached)
+						}
+
+						return
+					}
+
+					if !strings.Contains(stderr.String(), tt.diagnostic) {
+						t.Fatalf("exit %d, stderr %q, want %q", code, stderr.String(), tt.diagnostic)
+					}
+				})
+			}
+		})
+	}
+
+	for _, verb := range []string{"stop", "rm"} {
+		t.Run(verb, func(t *testing.T) {
+			p := newProbe()
+			var out, stderr bytes.Buffer
+			args := []string{"bg", verb, "-a", "backend"}
+			code := runWithExitCodeAndDeps(base, &out, &stderr, dockerDeps{api: p}, args)
+			unknownFlag := strings.Contains(stderr.String(), "unknown shorthand flag: 'a'")
+
+			if code != 1 || !unknownFlag || out.Len() != 0 || len(p.lifecycleTrace) != 0 {
+				t.Fatalf(
+					"exit %d, trace %v, stdout %q, stderr %q", code, p.lifecycleTrace, out.String(), stderr.String(),
+				)
+			}
+		})
+	}
+}
+
+type bgLifecycleAttachProbe struct {
+	*bgCLIProbe
+	attached docker.BGContainer
+}
+
+func (p *bgLifecycleAttachProbe) CheckTTY() error {
+	p.lifecycleTrace = append(p.lifecycleTrace, "tty")
+
+	return p.bgCLIProbe.CheckTTY()
+}
+
+func (p *bgLifecycleAttachProbe) AttachResolvedBG(_ context.Context, row docker.BGContainer) error {
+	p.lifecycleTrace = append(p.lifecycleTrace, "attach:"+row.ID)
+	p.attached = row
+
+	return p.errorAttach
+}

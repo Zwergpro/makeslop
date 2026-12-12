@@ -104,7 +104,7 @@ same input and output.
 | `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
 | `bg ssh-proxy <ms-target>` | OpenSSH `ProxyCommand` for a running background container. No Docker TTY; stdout carries only SSH bytes and diagnostics go to stderr. Preserves the server process's exit status. |
 | `bg stop [options] <uuid\|name>...` | Stop containers and end their processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
-| `bg start <uuid\|name>...` | Start stopped containers and open fresh shells. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
+| `bg start [options] <uuid\|name>...` | Start stopped containers and open fresh shells. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
 | `bg restart [options] <uuid\|name>...` | Start fresh sessions, keeping the same UUIDs and writable container layers. |
 | `bg remove [-f] <uuid\|name>...` (alias `bg rm`) | Delete containers and their writable layers, freeing their aliases. Does not remove volumes, unregister workspaces, or delete host files or caches. |
 
@@ -112,7 +112,12 @@ same input and output.
 They resolve all targets before acting, then process each distinct container once in the order
 it first appeared. They continue after individual failures, identify failed targets on stderr
 (even with `--quiet`), and exit nonzero if any target failed. Cancellation stops further work.
-Successful operations print nothing.
+Successful operations without attachment print nothing.
+
+`start` and `restart` accept `-a, --attach` with exactly one target. They check that stdin and
+stdout are terminals before resolving the target or changing its state. Once the session is
+ready, they attach to that same container without printing a UUID banner. A failed start or
+attachment does not remove the container.
 
 For `stop` and `restart`, `-t, --timeout SECONDS` sets the grace period: `-1` waits
 indefinitely, `0` forces an immediate stop, and positive values set the wait in seconds.
@@ -171,8 +176,8 @@ that still hold aliases. Removing the container frees the alias.
 Management commands work outside the project. Targets must match an exact alias or a full UUID;
 there are no partial matches or implicit project aliases. Docker names and IDs aren't used as
 targets. An ambiguous alias is rejected; use the full UUID from `bg ls -a` to select the container.
-Only `attach`, `exec`, and real `run --attach` require a TTY. Successful `stop`, `start`, `restart`,
-and `remove` print nothing to stdout. For `bg exec`, place makeslop flags before the UUID or name;
+`attach`, `exec`, real `run --attach`, `start --attach`, and `restart --attach` require a TTY.
+For `bg exec`, place makeslop flags before the UUID or name;
 arguments after the target, with an optional `--` separator, are passed to the command.
 
 `bg ssh-proxy` accepts `ms-<alias>` or `ms-<full-uuid>`. It strips exactly one `ms-` prefix:

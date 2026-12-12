@@ -214,6 +214,82 @@ func TestBGExec(t *testing.T) {
 	}
 }
 
+func TestAttachResolvedBG(t *testing.T) {
+	const (
+		alias = "backend"
+		id    = "daemon-id"
+	)
+
+	for _, tt := range []struct {
+		name, currentID string
+		state           container.ContainerState
+		wantErr         string
+	}{
+		{name: "original ID", currentID: id, state: "running"},
+		{name: "replaced ID", currentID: "replacement-id", state: "running", wantErr: "changed identity"},
+		{name: "stopped session", currentID: id, state: "exited", wantErr: "bg start " + testBGUUID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			_ = b.Close()
+
+			f := &bgExecClient{
+				bgIdentityClient: bgIdentityClient{
+					result: bgInspection(testBGUUID, "running"),
+					items:  []container.Summary{bgNamedSummary(testBGUUID, id, alias)},
+				},
+				connection: a,
+			}
+			f.result.Container.Config.Labels[bgNameLabel] = alias
+			d, err := New(
+				WithClient(f),
+				WithTTYCheck(func() bool { return true }),
+				WithRawMode(func(int) (*term.State, error) { return nil, nil }),
+				WithStreams(strings.NewReader(""), io.Discard),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			row, err := d.ResolveBG(t.Context(), alias)
+			if err != nil || row.ID != id || f.listCalls != 1 {
+				t.Fatalf("resolve: %+v, %v, list calls %d", row, err, f.listCalls)
+			}
+
+			f.items = []container.Summary{bgNamedSummary(secondBGUUID, "other-id", alias)}
+			f.result = bgInspection(testBGUUID, tt.state)
+			f.result.Container.ID = tt.currentID
+			f.listCalls, f.inspectCalls = 0, 0
+
+			err = d.AttachResolvedBG(t.Context(), row)
+			if f.listCalls != 0 || f.inspectCalls != 1 || f.inspected != "makeslop-"+testBGUUID {
+				t.Fatalf("attach queried %q, list calls %d, inspect calls %d", f.inspected, f.listCalls, f.inspectCalls)
+			}
+
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || f.execID != "" {
+					t.Fatalf("attach: %v, want %q and no exec (ID %q)", err, tt.wantErr, f.execID)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wantCmd := []string{"zmx", "attach", "agent", "/bin/zsh"}
+			correctTarget := f.execID == id && f.opts.User == "1000" && f.opts.WorkingDir == "/workspace/demo"
+			correctCommand := slices.Equal(f.opts.Cmd, wantCmd) && slices.Equal(f.opts.Env, bgZMXEnv)
+
+			if !correctTarget || !f.opts.TTY || !correctCommand {
+				t.Fatalf("exec %q %+v", f.execID, f.opts)
+			}
+		})
+	}
+}
+
 func TestBGExecCancelledWhileIdle(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()

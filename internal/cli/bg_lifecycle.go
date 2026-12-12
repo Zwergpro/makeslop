@@ -16,6 +16,7 @@ func newBGLifecycleCmd(verb, help string, deps dockerDeps) *cobra.Command {
 		timeout int
 		signal  string
 		force   bool
+		attach  bool
 	)
 
 	cmd := &cobra.Command{
@@ -23,6 +24,10 @@ func newBGLifecycleCmd(verb, help string, deps dockerDeps) *cobra.Command {
 		Short: help,
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if attach && len(args) != 1 {
+				return errors.New("--attach requires exactly one target")
+			}
+
 			opts := docker.BGStopOptions{Signal: signal}
 
 			if cmd.Flags().Changed("timeout") {
@@ -35,6 +40,12 @@ func newBGLifecycleCmd(verb, help string, deps dockerDeps) *cobra.Command {
 
 			if cmd.Flags().Changed("signal") && strings.TrimSpace(signal) == "" {
 				return errors.New("--signal must not be blank")
+			}
+
+			if attach {
+				if err := deps.api.CheckTTY(); err != nil {
+					return bgTTYError(err)
+				}
 			}
 
 			ctx := cmd.Context()
@@ -60,6 +71,24 @@ func newBGLifecycleCmd(verb, help string, deps dockerDeps) *cobra.Command {
 
 				if err != nil {
 					batchErr = errors.Join(batchErr, fmt.Errorf("%s %s: %w", verb, row.UUID, err))
+
+					continue
+				}
+
+				if !attach || ctx.Err() != nil {
+					continue
+				}
+
+				if err := bgTTYError(deps.api.AttachResolvedBG(ctx, row)); err != nil {
+					err = fmt.Errorf("attach %s: %w", row.UUID, err)
+
+					// The top-level handler propagates terminal exit codes without printing them.
+					var exit *docker.ExitError
+					if errors.As(err, &exit) {
+						fmt.Fprintf(cmd.ErrOrStderr(), "makeslop: %v\n", err)
+					}
+
+					batchErr = errors.Join(batchErr, err)
 				}
 			}
 
@@ -69,6 +98,10 @@ func newBGLifecycleCmd(verb, help string, deps dockerDeps) *cobra.Command {
 
 			return batchErr
 		},
+	}
+
+	if verb == "start" || verb == "restart" {
+		cmd.Flags().BoolVarP(&attach, "attach", "a", false, "attach to the terminal after it is ready")
 	}
 
 	switch verb {
