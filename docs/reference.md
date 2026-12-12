@@ -103,10 +103,54 @@ same input and output.
 | `bg attach <uuid\|name>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
 | `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
 | `bg ssh-proxy <ms-target>` | OpenSSH `ProxyCommand` for a running background container. No Docker TTY; stdout carries only SSH bytes and diagnostics go to stderr. Preserves the server process's exit status. |
-| `bg stop <uuid\|name>` | Stop and end its processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
-| `bg start <uuid\|name>` | Start a stopped container and open a fresh shell. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
-| `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
-| `bg remove <uuid\|name>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
+| `bg stop [options] <uuid\|name>...` | Stop containers and end their processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
+| `bg start [options] <uuid\|name>...` | Start stopped containers and open fresh shells. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
+| `bg restart [options] <uuid\|name>...` | Start fresh sessions, keeping the same UUIDs and writable container layers. |
+| `bg remove [-f] <uuid\|name>...` (alias `bg rm`) | Delete containers and their writable layers, freeing their aliases. Does not remove volumes, unregister workspaces, or delete host files or caches. |
+| `bg prune [--current] [-f]` | Confirm and remove a fixed list of stopped makeslop containers and their writable layers. Takes no targets. |
+
+`start`, `stop`, `restart`, and `remove` require at least one exact alias or full makeslop UUID.
+They resolve all targets before acting, then process each distinct container once in the order
+it first appeared. They continue after individual failures, identify failed targets on stderr
+(even with `--quiet`), and exit nonzero if any target failed. Cancellation stops further work.
+Successful operations without attachment print nothing.
+
+`start` and `restart` accept `-a, --attach` with exactly one target. They check that stdin and
+stdout are terminals before resolving the target or changing its state. Once the session is
+ready, they attach to that same container without printing a UUID banner. A failed start or
+attachment does not remove the container.
+
+For `stop` and `restart`, `-t, --timeout SECONDS` sets the grace period: `-1` waits
+indefinitely, `0` forces an immediate stop, and positive values set the wait in seconds.
+`-s, --signal SIGNAL` sets the stop signal. Leave these flags unset for Docker's defaults.
+Timeouts below `-1` and blank signals are rejected. Restarting an already stopped container
+just starts it; stop options do not affect startup.
+
+`remove` and `rm` reject running containers by default. Stop them first or use
+`-f, --force` to allow removal while running. Paused, restarting, removing, and unknown
+states are rejected even with `--force`.
+
+`bg prune` selects containers in `created`, `exited`, or `dead` state on the selected daemon,
+including containers that have never started. By default it checks all projects without reading
+workspace settings. `--current` uses the same exact registered project-name match as
+`bg ls --current`. This matches labels, not ownership. If workspace lookup fails, prune stops
+before listing; it does not fall back to all projects.
+
+If nothing matches, `bg prune` succeeds silently without reading stdin. Otherwise it lists the
+candidates on stderr (UUID, name, project, and state), replaces control characters with `?`,
+and prompts once, even with `--quiet`. Only `y` or `yes`, ignoring case and surrounding
+whitespace, confirms. A final reply does not need a newline. An unconfirmed reply, including a
+blank line, cancels successfully. EOF without a reply or an I/O failure during confirmation
+fails without removing anything. With `bg prune`, `-f, --force` only skips confirmation and never
+reads stdin. Unlike `bg remove --force`, it never forces Docker removal.
+
+Prune only attempts the containers from the original list. Before removing each one, it
+rechecks its identity and state. If a candidate disappeared, was replaced, or is now running,
+prune reports a failure without removing or substituting it. Prune prints one full makeslop
+UUID per successful removal to stdout, even with `--quiet` or `-f`. It reports failures
+by UUID on stderr, continues to the other candidates, and exits nonzero if any failed.
+Cancellation stops further removals. Prune frees aliases and deletes the writable layers, not
+volumes, host files, caches, or workspace registrations.
 
 By default, `bg ls` lists running containers across all projects, newest by creation time first,
 then by UUID (ascending) for ties. Use `bg ls -a` (`--all`) for the previous all-states listing,
@@ -155,8 +199,8 @@ that still hold aliases. Removing the container frees the alias.
 Management commands work outside the project. Targets must match an exact alias or a full UUID;
 there are no partial matches or implicit project aliases. Docker names and IDs aren't used as
 targets. An ambiguous alias is rejected; use the full UUID from `bg ls -a` to select the container.
-Only `attach`, `exec`, and real `run --attach` require a TTY. Successful `stop`, `start`, `restart`,
-and `remove` print nothing to stdout. For `bg exec`, place makeslop flags before the UUID or name;
+`attach`, `exec`, real `run --attach`, `start --attach`, and `restart --attach` require a TTY.
+For `bg exec`, place makeslop flags before the UUID or name;
 arguments after the target, with an optional `--` separator, are passed to the command.
 
 `bg ssh-proxy` accepts `ms-<alias>` or `ms-<full-uuid>`. It strips exactly one `ms-` prefix:

@@ -34,6 +34,13 @@ type bgCLIProbe struct {
 	beforeRun                     func(context.Context)
 	sshTarget                     string
 	sshProxy                      func(context.Context, io.Reader, io.Writer, io.Writer) error
+	lifecycleTrace                []string
+	lifecycleActions              []docker.BGContainer
+	stopOptions                   []docker.BGStopOptions
+	removeForces                  []bool
+	resolved                      map[string]docker.BGContainer
+	beforeResolve                 func(context.Context, string)
+	onLifecycleAction             func(context.Context, string) error
 }
 
 func (p *bgCLIProbe) CheckTTY() error {
@@ -90,30 +97,50 @@ func (p *bgCLIProbe) SSHProxyBG(ctx context.Context, target string, stdin io.Rea
 	return p.sshProxy(ctx, stdin, stdout, stderr)
 }
 
-func (p *bgCLIProbe) StopBG(_ context.Context, id string) error {
-	p.calls = append(p.calls, "stop")
-	p.uuid = id
+func (p *bgCLIProbe) ResolveBG(ctx context.Context, target string) (docker.BGContainer, error) {
+	p.lifecycleTrace = append(p.lifecycleTrace, "resolve:"+target)
 
-	return nil
+	if p.beforeResolve != nil {
+		p.beforeResolve(ctx, target)
+	}
+
+	row, ok := p.resolved[target]
+	if !ok {
+		return docker.BGContainer{}, errors.New("not found")
+	}
+
+	return row, nil
 }
 
-func (p *bgCLIProbe) StartBG(_ context.Context, id string) error {
-	p.calls = append(p.calls, "start")
-	p.uuid = id
-
-	return nil
+func (p *bgCLIProbe) StartBG(ctx context.Context, row docker.BGContainer) error {
+	return p.recordLifecycleAction(ctx, "start", row)
 }
 
-func (p *bgCLIProbe) RemoveBG(_ context.Context, id string) error {
-	p.calls = append(p.calls, "remove")
-	p.uuid = id
+func (p *bgCLIProbe) StopBG(ctx context.Context, row docker.BGContainer, opts docker.BGStopOptions) error {
+	p.stopOptions = append(p.stopOptions, opts)
 
-	return nil
+	return p.recordLifecycleAction(ctx, "stop", row)
 }
 
-func (p *bgCLIProbe) RestartBG(_ context.Context, id string) error {
-	p.calls = append(p.calls, "restart")
-	p.uuid = id
+func (p *bgCLIProbe) RestartBG(ctx context.Context, row docker.BGContainer, opts docker.BGStopOptions) error {
+	p.stopOptions = append(p.stopOptions, opts)
+
+	return p.recordLifecycleAction(ctx, "restart", row)
+}
+
+func (p *bgCLIProbe) RemoveBG(ctx context.Context, row docker.BGContainer, force bool) error {
+	p.removeForces = append(p.removeForces, force)
+
+	return p.recordLifecycleAction(ctx, "remove", row)
+}
+
+func (p *bgCLIProbe) recordLifecycleAction(ctx context.Context, verb string, row docker.BGContainer) error {
+	p.lifecycleTrace = append(p.lifecycleTrace, verb+":"+row.ID)
+	p.lifecycleActions = append(p.lifecycleActions, row)
+
+	if p.onLifecycleAction != nil {
+		return p.onLifecycleAction(ctx, row.ID)
+	}
 
 	return nil
 }
@@ -416,18 +443,16 @@ func TestBGCommands(t *testing.T) {
 		})
 
 		for _, target := range []string{bgTestUUID, "backend"} {
-			for _, verb := range []string{"start", "stop", "restart", "remove", "attach"} {
-				p.calls = nil
-				out, errText, err := runCmdWithDeps(t, base, deps, "bg", verb, target)
-				silent := out == "" && errText == ""
-				calledTarget := p.uuid == target && slices.Equal(p.calls, []string{verb})
-				if err != nil || !silent || !calledTarget {
-					t.Fatalf("%s %s: %q %q %v %v", verb, target, out, errText, err, p.calls)
-				}
+			p.calls = nil
+			out, errText, err := runCmdWithDeps(t, base, deps, "bg", "attach", target)
+			silent := out == "" && errText == ""
+			calledTarget := p.uuid == target && slices.Equal(p.calls, []string{"attach"})
+			if err != nil || !silent || !calledTarget {
+				t.Fatalf("attach %s: %q %q %v %v", target, out, errText, err, p.calls)
+			}
 
-				if _, _, err := runCmdWithDeps(t, base, deps, "bg", verb, target, "extra"); err == nil {
-					t.Fatalf("%s %s accepted extra args", verb, target)
-				}
+			if _, _, err := runCmdWithDeps(t, base, deps, "bg", "attach", target, "extra"); err == nil {
+				t.Fatalf("attach %s accepted extra args", target)
 			}
 		}
 

@@ -146,6 +146,28 @@ func (d *Docker) ListBG(ctx context.Context) ([]BGContainer, error) {
 	return rows, nil
 }
 
+// ResolveBG verifies the container identified by an exact alias or full UUID.
+func (d *Docker) ResolveBG(ctx context.Context, target string) (BGContainer, error) {
+	return d.lookupBG(ctx, target)
+}
+
+func (d *Docker) recheckBG(ctx context.Context, saved BGContainer) (BGContainer, error) {
+	if saved.ID == "" || !validBGUUID(saved.UUID) {
+		return BGContainer{}, fmt.Errorf("invalid saved background container identity")
+	}
+
+	row, err := d.inspectBG(ctx, saved.UUID)
+	if err != nil {
+		return BGContainer{}, err
+	}
+
+	if row.ID != saved.ID || row.Project != saved.Project {
+		return BGContainer{}, fmt.Errorf("background container %s changed identity", saved.UUID)
+	}
+
+	return row, nil
+}
+
 func (d *Docker) lookupBG(ctx context.Context, target string) (BGContainer, error) {
 	if validBGUUID(target) {
 		return d.inspectBG(ctx, target)
