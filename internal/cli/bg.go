@@ -24,10 +24,10 @@ func newBGCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.
 		bgTargetCmd("attach", "Reconnect to a background terminal", deps.api.AttachBG),
 		newBGExecCmd(deps),
 		newBGSSHProxyCmd(deps),
-		bgTargetCmd("stop", "Stop a background container without removing it", deps.api.StopBG),
-		bgTargetCmd("start", "Start a stopped background container", deps.api.StartBG),
-		bgTargetCmd("restart", "Replace a background terminal with a fresh session", deps.api.RestartBG),
-		bgTargetCmd("remove", "Remove a stopped background container", deps.api.RemoveBG),
+		newBGLifecycleCmd("stop", "Stop background containers without removing them", deps),
+		newBGLifecycleCmd("start", "Start stopped background containers", deps),
+		newBGLifecycleCmd("restart", "Replace background terminals with fresh sessions", deps),
+		newBGLifecycleCmd("remove", "Remove background containers", deps),
 	)
 
 	return cmd

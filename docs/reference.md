@@ -103,10 +103,26 @@ same input and output.
 | `bg attach <uuid\|name>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
 | `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
 | `bg ssh-proxy <ms-target>` | OpenSSH `ProxyCommand` for a running background container. No Docker TTY; stdout carries only SSH bytes and diagnostics go to stderr. Preserves the server process's exit status. |
-| `bg stop <uuid\|name>` | Stop and end its processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
-| `bg start <uuid\|name>` | Start a stopped container and open a fresh shell. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
-| `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
-| `bg remove <uuid\|name>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
+| `bg stop [options] <uuid\|name>...` | Stop containers and end their processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
+| `bg start <uuid\|name>...` | Start stopped containers and open fresh shells. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
+| `bg restart [options] <uuid\|name>...` | Start fresh sessions, keeping the same UUIDs and writable container layers. |
+| `bg remove [-f] <uuid\|name>...` (alias `bg rm`) | Delete containers and their writable layers, freeing their aliases. Does not remove volumes, unregister workspaces, or delete host files or caches. |
+
+`start`, `stop`, `restart`, and `remove` require at least one exact alias or full makeslop UUID.
+They resolve all targets before acting, then process each distinct container once in the order
+it first appeared. They continue after individual failures, identify failed targets on stderr
+(even with `--quiet`), and exit nonzero if any target failed. Cancellation stops further work.
+Successful operations print nothing.
+
+For `stop` and `restart`, `-t, --timeout SECONDS` sets the grace period: `-1` waits
+indefinitely, `0` forces an immediate stop, and positive values set the wait in seconds.
+`-s, --signal SIGNAL` sets the stop signal. Leave these flags unset for Docker's defaults.
+Timeouts below `-1` and blank signals are rejected. Restarting an already stopped container
+just starts it; stop options do not affect startup.
+
+`remove` and `rm` reject running containers by default. Stop them first or use
+`-f, --force` to allow removal while running. Paused, restarting, removing, and unknown
+states are rejected even with `--force`.
 
 By default, `bg ls` lists running containers across all projects, newest by creation time first,
 then by UUID (ascending) for ties. Use `bg ls -a` (`--all`) for the previous all-states listing,

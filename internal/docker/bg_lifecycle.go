@@ -72,9 +72,15 @@ func (d *Docker) RunBG(ctx context.Context, s BackgroundSpec) (err error) {
 	return d.startBG(ctx, BGContainer{UUID: uuid, ID: created.ID})
 }
 
+// BGStopOptions leaves the daemon defaults in effect when Timeout and Signal are unset.
+type BGStopOptions struct {
+	Timeout *int
+	Signal  string
+}
+
 // StartBG starts a stopped container or confirms an existing session is ready.
-func (d *Docker) StartBG(ctx context.Context, uuid string) error {
-	c, err := d.lookupBG(ctx, uuid)
+func (d *Docker) StartBG(ctx context.Context, saved BGContainer) error {
+	c, err := d.recheckBG(ctx, saved)
 	if err != nil {
 		return err
 	}
@@ -92,37 +98,39 @@ func (d *Docker) StartBG(ctx context.Context, uuid string) error {
 
 	ready, err := d.bgSessionReady(probeCtx, c.ID)
 	if err != nil {
-		return bgDaemonError("check session in", uuid, err)
+		return bgDaemonError("check session in", c.UUID, err)
 	}
 
 	if ready {
 		return nil
 	}
 
-	return fmt.Errorf("session unavailable; use 'makeslop bg restart %s'", uuid)
+	return fmt.Errorf("session unavailable; use 'makeslop bg restart %s'", c.UUID)
 }
 
 // RestartBG replaces any live session without replacing the container.
-func (d *Docker) RestartBG(ctx context.Context, uuid string) error {
-	c, err := d.lookupBG(ctx, uuid)
+func (d *Docker) RestartBG(ctx context.Context, saved BGContainer, opts BGStopOptions) error {
+	c, err := d.recheckBG(ctx, saved)
 	if err != nil {
 		return err
 	}
 
+	if !c.running && !c.stopped {
+		return bgStateError(c)
+	}
+
 	if c.running {
-		if err := d.stopBG(ctx, c); err != nil {
+		if err := d.stopBG(ctx, c, opts); err != nil {
 			return err
 		}
-	} else if !c.stopped {
-		return bgStateError(c)
 	}
 
 	return d.startBG(ctx, c)
 }
 
 // StopBG stops a background container but keeps it and its writable layer.
-func (d *Docker) StopBG(ctx context.Context, uuid string) error {
-	c, err := d.lookupBG(ctx, uuid)
+func (d *Docker) StopBG(ctx context.Context, saved BGContainer, opts BGStopOptions) error {
+	c, err := d.recheckBG(ctx, saved)
 	if err != nil {
 		return err
 	}
@@ -135,34 +143,35 @@ func (d *Docker) StopBG(ctx context.Context, uuid string) error {
 		return bgStateError(c)
 	}
 
-	return d.stopBG(ctx, c)
+	return d.stopBG(ctx, c, opts)
 }
 
-func (d *Docker) stopBG(ctx context.Context, c BGContainer) error {
-	if _, err := d.client.ContainerStop(ctx, c.ID, moby.ContainerStopOptions{}); err != nil {
+func (d *Docker) stopBG(ctx context.Context, c BGContainer, opts BGStopOptions) error {
+	_, err := d.client.ContainerStop(ctx, c.ID, moby.ContainerStopOptions{Timeout: opts.Timeout, Signal: opts.Signal})
+	if err != nil {
 		return bgDaemonError("stop", c.UUID, err)
 	}
 
 	return nil
 }
 
-// RemoveBG removes only a stopped background container.
-func (d *Docker) RemoveBG(ctx context.Context, uuid string) error {
-	c, err := d.lookupBG(ctx, uuid)
+// RemoveBG removes a stopped container, or a running one if force is set, without removing volumes.
+func (d *Docker) RemoveBG(ctx context.Context, saved BGContainer, force bool) error {
+	c, err := d.recheckBG(ctx, saved)
 	if err != nil {
 		return err
 	}
 
-	if c.running {
-		return fmt.Errorf("container running; use 'makeslop bg stop %s' before removing it", uuid)
+	if c.running && !force {
+		return fmt.Errorf("container running; use 'makeslop bg stop %s' before removing it", c.UUID)
 	}
 
-	if !c.stopped {
+	if !c.stopped && !c.running {
 		return bgStateError(c)
 	}
 
-	if _, err := d.client.ContainerRemove(ctx, c.ID, moby.ContainerRemoveOptions{}); err != nil {
-		return bgDaemonError("remove", uuid, err)
+	if _, err := d.client.ContainerRemove(ctx, c.ID, moby.ContainerRemoveOptions{Force: force}); err != nil {
+		return bgDaemonError("remove", c.UUID, err)
 	}
 
 	return nil

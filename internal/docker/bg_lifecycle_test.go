@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	moby "github.com/moby/moby/client"
 )
@@ -73,7 +74,9 @@ type bgLifecycleClient struct {
 	createOptions   moby.ContainerCreateOptions
 	mutationID      string
 	removed         string
-	forced          bool
+	stopOptions     []moby.ContainerStopOptions
+	stopBounded     bool
+	removeOptions   moby.ContainerRemoveOptions
 	cleanupCtxErr   error
 	cleanupErr      error
 	startErr        error
@@ -142,12 +145,14 @@ func (f *bgLifecycleClient) ContainerStart(
 }
 
 func (f *bgLifecycleClient) ContainerStop(
-	_ context.Context,
+	ctx context.Context,
 	id string,
-	_ moby.ContainerStopOptions,
+	opts moby.ContainerStopOptions,
 ) (moby.ContainerStopResult, error) {
 	f.calls = append(f.calls, "stop")
 	f.mutations = append(f.mutations, "stop:"+id)
+	f.stopOptions = append(f.stopOptions, opts)
+	_, f.stopBounded = ctx.Deadline()
 	f.mutationID = id
 	f.result = bgInspection(testBGUUID, "exited")
 
@@ -162,7 +167,7 @@ func (f *bgLifecycleClient) ContainerRemove(
 	f.calls = append(f.calls, "remove")
 	f.mutations = append(f.mutations, "remove:"+id)
 	f.removed = id
-	f.forced = opts.Force
+	f.removeOptions = opts
 	f.cleanupCtxErr = ctx.Err()
 
 	if f.cleanupErr == nil {
@@ -208,7 +213,8 @@ func TestBGStartProbeError(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f.result = bgInspection(testBGUUID, "running")
-			err := (&Docker{client: f}).StartBG(t.Context(), testBGUUID)
+			saved := BGContainer{UUID: testBGUUID, ID: "daemon-id", Project: "demo"}
+			err := (&Docker{client: f}).StartBG(t.Context(), saved)
 			if !errors.Is(err, cause) || strings.Contains(err.Error(), "restart") {
 				t.Fatalf("probe failure: %v", err)
 			}
@@ -272,16 +278,26 @@ func TestBGProbeStalledResponse(t *testing.T) {
 }
 
 func TestBGLifecycle(t *testing.T) {
+	stop := func(d *Docker, ctx context.Context, c BGContainer) error {
+		return d.StopBG(ctx, c, BGStopOptions{})
+	}
+	restart := func(d *Docker, ctx context.Context, c BGContainer) error {
+		return d.RestartBG(ctx, c, BGStopOptions{})
+	}
+	remove := func(d *Docker, ctx context.Context, c BGContainer) error {
+		return d.RemoveBG(ctx, c, false)
+	}
+
 	for _, tt := range []struct {
 		name          string
 		state         container.ContainerState
-		action        func(*Docker, context.Context, string) error
+		action        func(*Docker, context.Context, BGContainer) error
 		calls         []string
 		wantErr       string
 		probeExitCode int
 	}{
-		{"stop running", "running", (*Docker).StopBG, []string{"inspect", "stop"}, "", 0},
-		{"stop stopped", "exited", (*Docker).StopBG, []string{"inspect"}, "", 0},
+		{"stop running", "running", stop, []string{"inspect", "stop"}, "", 0},
+		{"stop stopped", "exited", stop, []string{"inspect"}, "", 0},
 		{"start ready", "running", (*Docker).StartBG, []string{"inspect", "probe"}, "", 0},
 		{"start running unready", "running", (*Docker).StartBG, []string{"inspect", "probe"}, "bg restart", 1},
 		{"probe could not execute", "running", (*Docker).StartBG, []string{"inspect", "probe"}, "status 126", 126},
@@ -289,15 +305,15 @@ func TestBGLifecycle(t *testing.T) {
 		{
 			name:   "restart running",
 			state:  "running",
-			action: (*Docker).RestartBG,
+			action: restart,
 			calls:  []string{"inspect", "stop", "start", "inspect", "probe"},
 		},
-		{"restart stopped", "exited", (*Docker).RestartBG, []string{"inspect", "start", "inspect", "probe"}, "", 0},
-		{"remove stopped", "exited", (*Docker).RemoveBG, []string{"inspect", "remove"}, "", 0},
-		{"remove running", "running", (*Docker).RemoveBG, []string{"inspect"}, "bg stop", 0},
-		{"remove paused", "paused", (*Docker).RemoveBG, []string{"inspect"}, "paused", 0},
+		{"restart stopped", "exited", restart, []string{"inspect", "start", "inspect", "probe"}, "", 0},
+		{"remove stopped", "exited", remove, []string{"inspect", "remove"}, "", 0},
+		{"remove running", "running", remove, []string{"inspect"}, "bg stop", 0},
+		{"remove paused", "paused", remove, []string{"inspect"}, "paused", 0},
 		{"start restarting", "restarting", (*Docker).StartBG, []string{"inspect"}, "restarting", 0},
-		{"stop removing", "removing", (*Docker).StopBG, []string{"inspect"}, "removing", 0},
+		{"stop removing", "removing", stop, []string{"inspect"}, "removing", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &bgLifecycleClient{
@@ -305,7 +321,8 @@ func TestBGLifecycle(t *testing.T) {
 				probeExitCode:    tt.probeExitCode,
 			}
 			d := &Docker{client: f}
-			err := tt.action(d, t.Context(), testBGUUID)
+			saved := BGContainer{UUID: testBGUUID, ID: "daemon-id", Project: "demo", State: "exited", stopped: true}
+			err := tt.action(d, t.Context(), saved)
 			unexpectedError := tt.wantErr == "" && err != nil
 			missingError := tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr))
 			if unexpectedError || missingError {
@@ -321,11 +338,147 @@ func TestBGLifecycle(t *testing.T) {
 			}
 
 			wrongTarget := f.mutationID != "" && f.mutationID != "daemon-id"
-			unsafeRemoval := f.removed != "" && (f.removed != "daemon-id" || f.forced)
+			unsafeRemoval := f.removed != "" &&
+				(f.removed != "daemon-id" || f.removeOptions != (moby.ContainerRemoveOptions{}))
 			if wrongTarget || unsafeRemoval {
 				t.Fatal("wrong lifecycle mutation")
 			}
 		})
+	}
+}
+
+func TestBGLifecycleOptions(t *testing.T) {
+	saved := BGContainer{UUID: testBGUUID, ID: "daemon-id", Project: "demo"}
+	indefinite, immediate, grace := -1, 0, 5
+
+	for _, verb := range []struct {
+		name   string
+		action func(*Docker, context.Context, BGContainer, BGStopOptions) error
+	}{
+		{"stop", (*Docker).StopBG},
+		{"restart", (*Docker).RestartBG},
+	} {
+		for _, tt := range []struct {
+			name string
+			opts BGStopOptions
+			want moby.ContainerStopOptions
+		}{
+			{"omitted", BGStopOptions{}, moby.ContainerStopOptions{}},
+			{"indefinite", BGStopOptions{Timeout: &indefinite}, moby.ContainerStopOptions{Timeout: &indefinite}},
+			{"immediate", BGStopOptions{Timeout: &immediate}, moby.ContainerStopOptions{Timeout: &immediate}},
+			{"signal", BGStopOptions{Signal: "SIGINT"}, moby.ContainerStopOptions{Signal: "SIGINT"}},
+			{
+				"grace and signal",
+				BGStopOptions{Timeout: &grace, Signal: "SIGINT"},
+				moby.ContainerStopOptions{Timeout: &grace, Signal: "SIGINT"},
+			},
+		} {
+			t.Run(verb.name+"/"+tt.name, func(t *testing.T) {
+				f := &bgLifecycleClient{bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, "running")}}
+				if err := verb.action(&Docker{client: f}, t.Context(), saved, tt.opts); err != nil {
+					t.Fatal(err)
+				}
+
+				got, want := f.stopOptions, []moby.ContainerStopOptions{tt.want}
+				if !reflect.DeepEqual(got, want) || f.stopBounded {
+					t.Fatalf("stop options %+v, want %+v; deadline %v", got, want, f.stopBounded)
+				}
+			})
+		}
+	}
+
+	t.Run("restart stopped without stopping", func(t *testing.T) {
+		f := &bgLifecycleClient{bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, "exited")}}
+		err := (&Docker{client: f}).RestartBG(t.Context(), saved, BGStopOptions{Signal: "SIGINT"})
+		if err != nil || len(f.stopOptions) != 0 || !slices.Equal(f.mutations, []string{"start:daemon-id"}) {
+			t.Fatal(err, f.stopOptions, f.mutations)
+		}
+	})
+
+	for _, tt := range []struct {
+		name  string
+		state container.ContainerState
+		force bool
+	}{
+		{"remove stopped", "exited", false},
+		{"force remove stopped", "exited", true},
+		{"force remove running", "running", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &bgLifecycleClient{bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, tt.state)}}
+			err := (&Docker{client: f}).RemoveBG(t.Context(), saved, tt.force)
+			want := moby.ContainerRemoveOptions{Force: tt.force}
+
+			if err != nil || f.removed != "daemon-id" || !reflect.DeepEqual(f.removeOptions, want) {
+				t.Fatalf("removed %q with options %+v, want %+v; error %v", f.removed, f.removeOptions, want, err)
+			}
+		})
+	}
+
+	for _, state := range []container.ContainerState{"paused", "restarting", "removing", "unknown"} {
+		t.Run("force rejects "+string(state), func(t *testing.T) {
+			f := &bgLifecycleClient{bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, state)}}
+			err := (&Docker{client: f}).RemoveBG(t.Context(), saved, true)
+			if err == nil || !strings.Contains(err.Error(), string(state)) || len(f.mutations) != 0 {
+				t.Fatal(err, f.mutations)
+			}
+		})
+	}
+}
+
+func TestBGLifecycleRecheck(t *testing.T) {
+	actions := map[string]func(*Docker, context.Context, BGContainer) error{
+		"start": (*Docker).StartBG,
+		"stop": func(d *Docker, ctx context.Context, c BGContainer) error {
+			return d.StopBG(ctx, c, BGStopOptions{})
+		},
+		"restart": func(d *Docker, ctx context.Context, c BGContainer) error {
+			return d.RestartBG(ctx, c, BGStopOptions{})
+		},
+		"remove": func(d *Docker, ctx context.Context, c BGContainer) error {
+			return d.RemoveBG(ctx, c, true)
+		},
+	}
+
+	for _, tt := range []struct {
+		name        string
+		change      func(*bgLifecycleClient, *BGContainer)
+		wantInspect bool
+	}{
+		{"missing", func(f *bgLifecycleClient, _ *BGContainer) { f.inspectErr = errdefs.ErrNotFound }, true},
+		{"foreign", func(f *bgLifecycleClient, _ *BGContainer) { f.result.Container.Config.Labels = nil }, true},
+		{"changed ID", func(f *bgLifecycleClient, _ *BGContainer) { f.result.Container.ID = "other-id" }, true},
+		{
+			name: "changed project",
+			change: func(f *bgLifecycleClient, _ *BGContainer) {
+				f.result.Container.Config.Labels[bgProjectLabel] = "other-project"
+			},
+			wantInspect: true,
+		},
+		{"empty saved ID", func(_ *bgLifecycleClient, c *BGContainer) { c.ID = "" }, false},
+		{"invalid saved UUID", func(_ *bgLifecycleClient, c *BGContainer) { c.UUID = "backend" }, false},
+	} {
+		for verb, action := range actions {
+			t.Run(tt.name+"/"+verb, func(t *testing.T) {
+				saved := BGContainer{UUID: testBGUUID, ID: "daemon-id", Project: "demo"}
+				f := &bgLifecycleClient{bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, "running")}}
+				tt.change(f, &saved)
+
+				err := action(&Docker{client: f}, t.Context(), saved)
+				if err == nil || len(f.mutations) != 0 {
+					t.Fatal(err, f.mutations)
+				}
+
+				wantInspect := ""
+				if tt.wantInspect {
+					wantInspect = bgPrefix + testBGUUID
+				}
+
+				if f.inspected != wantInspect || f.listCalls != 0 {
+					t.Fatalf("inspected %q, want %q; listed %d times", f.inspected, wantInspect, f.listCalls)
+				}
+			})
+		}
 	}
 }
 
@@ -335,7 +488,8 @@ func TestBGRestartStartFailureKeepsContainer(t *testing.T) {
 		startErr:         context.DeadlineExceeded,
 	}
 	d := &Docker{client: f}
-	err := d.RestartBG(t.Context(), testBGUUID)
+	saved := BGContainer{UUID: testBGUUID, ID: "daemon-id", Project: "demo"}
+	err := d.RestartBG(t.Context(), saved, BGStopOptions{})
 	if !f.startBounded || !errors.Is(err, context.DeadlineExceeded) || f.removed != "" {
 		t.Fatalf("restart: deadline=%v, removed=%q, err=%v", f.startBounded, f.removed, err)
 	}
@@ -392,7 +546,7 @@ func TestBGRun(t *testing.T) {
 				if !queriedSession || !slices.Contains(f.probeOptions.Env, "ZMX_DIR=/tmp/makeslop-zmx") {
 					t.Fatalf("probe %+v", f.probeOptions)
 				}
-			} else if err == nil || f.removed != "new-id" || !f.forced || f.cleanupCtxErr != nil {
+			} else if err == nil || f.removed != "new-id" || !f.removeOptions.Force || f.cleanupCtxErr != nil {
 				t.Fatalf("cleanup: %v, %v", f.calls, err)
 			}
 
@@ -475,8 +629,8 @@ func TestBGRunName(t *testing.T) {
 				t.Fatalf("err=%v, lists=%d, mutations=%v, calls=%v", err, f.listCalls, f.mutations, f.calls)
 			}
 
-			if slices.Contains(f.calls, "start") || f.forced != tt.wantCleanup {
-				t.Fatal(f.calls, f.forced)
+			if slices.Contains(f.calls, "start") || f.removeOptions.Force != tt.wantCleanup {
+				t.Fatal(f.calls, f.removeOptions.Force)
 			}
 
 			if slices.Contains(f.calls, "inspect") || !strings.Contains(err.Error(), "backend") {
@@ -499,12 +653,17 @@ func TestBGRunNameReuse(t *testing.T) {
 	f.result.Container.Config.Labels[bgNameLabel] = "backend"
 	d := &Docker{client: f}
 
-	if err := d.RemoveBG(ctx, "backend"); err != nil {
+	saved, err := d.ResolveBG(ctx, "backend")
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if f.removed != "daemon-id" || f.forced || len(f.items) != 0 {
-		t.Fatal(f.removed, f.forced, f.items)
+	if err := d.RemoveBG(ctx, saved, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if f.removed != "daemon-id" || f.removeOptions != (moby.ContainerRemoveOptions{}) || len(f.items) != 0 {
+		t.Fatal(f.removed, f.removeOptions, f.items)
 	}
 
 	spec, err := BuildBackground(modeInputs(), testBGUUID, "backend")

@@ -33,10 +33,11 @@ type backgroundRunner interface {
 	AttachBG(context.Context, string) error
 	ExecBG(context.Context, string, []string) error
 	SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.Writer) error
-	StopBG(context.Context, string) error
-	StartBG(context.Context, string) error
-	RestartBG(context.Context, string) error
-	RemoveBG(context.Context, string) error
+	ResolveBG(context.Context, string) (docker.BGContainer, error)
+	StartBG(context.Context, docker.BGContainer) error
+	StopBG(context.Context, docker.BGContainer, docker.BGStopOptions) error
+	RestartBG(context.Context, docker.BGContainer, docker.BGStopOptions) error
+	RemoveBG(context.Context, docker.BGContainer, bool) error
 }
 
 // dockerAPI is everything the commands need from docker.
@@ -140,10 +141,18 @@ func (s dockerNewErrStub) SSHProxyBG(context.Context, string, io.Reader, io.Writ
 	return s.err
 }
 
-func (s dockerNewErrStub) StopBG(context.Context, string) error { return s.err }
+func (s dockerNewErrStub) ResolveBG(context.Context, string) (docker.BGContainer, error) {
+	return docker.BGContainer{}, s.err
+}
 
-func (s dockerNewErrStub) StartBG(context.Context, string) error { return s.err }
+func (s dockerNewErrStub) StartBG(context.Context, docker.BGContainer) error { return s.err }
 
-func (s dockerNewErrStub) RestartBG(context.Context, string) error { return s.err }
+func (s dockerNewErrStub) StopBG(context.Context, docker.BGContainer, docker.BGStopOptions) error {
+	return s.err
+}
 
-func (s dockerNewErrStub) RemoveBG(context.Context, string) error { return s.err }
+func (s dockerNewErrStub) RestartBG(context.Context, docker.BGContainer, docker.BGStopOptions) error {
+	return s.err
+}
+
+func (s dockerNewErrStub) RemoveBG(context.Context, docker.BGContainer, bool) error { return s.err }

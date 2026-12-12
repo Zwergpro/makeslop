@@ -67,13 +67,21 @@ func (*fakeDocker) SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.
 	return nil
 }
 
-func (*fakeDocker) StopBG(context.Context, string) error { return nil }
+func (*fakeDocker) ResolveBG(context.Context, string) (docker.BGContainer, error) {
+	return docker.BGContainer{}, nil
+}
 
-func (*fakeDocker) StartBG(context.Context, string) error { return nil }
+func (*fakeDocker) StartBG(context.Context, docker.BGContainer) error { return nil }
 
-func (*fakeDocker) RestartBG(context.Context, string) error { return nil }
+func (*fakeDocker) StopBG(context.Context, docker.BGContainer, docker.BGStopOptions) error {
+	return nil
+}
 
-func (*fakeDocker) RemoveBG(context.Context, string) error { return nil }
+func (*fakeDocker) RestartBG(context.Context, docker.BGContainer, docker.BGStopOptions) error {
+	return nil
+}
+
+func (*fakeDocker) RemoveBG(context.Context, docker.BGContainer, bool) error { return nil }
 
 func (f *fakeDocker) Run(_ context.Context, s docker.ForegroundSpec) error {
 	if !f.isTTY {
