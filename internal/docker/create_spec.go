@@ -58,7 +58,7 @@ func BuildForeground(in BuildInputs) (ForegroundSpec, error) {
 	return ForegroundSpec{create: s}, nil
 }
 
-// BuildBackground prepares a background launch. An empty name omits the alias.
+// BuildBackground prepares a background launch. An empty name leaves the container unnamed.
 func BuildBackground(in BuildInputs, uuid, name string) (BackgroundSpec, error) {
 	if !validBGUUID(uuid) {
 		return BackgroundSpec{}, fmt.Errorf("expected a full background UUID")
