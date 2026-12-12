@@ -80,7 +80,7 @@ func runBG(
 		id = uuid.NewV4().String()
 	}
 
-	spec, err := docker.BuildBackground(launch.Inputs, id)
+	spec, err := docker.BuildBackground(launch.Inputs, id, "")
 	if err != nil {
 		return err
 	}

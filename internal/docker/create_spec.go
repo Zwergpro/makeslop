@@ -58,9 +58,14 @@ func BuildForeground(in BuildInputs) (ForegroundSpec, error) {
 	return ForegroundSpec{create: s}, nil
 }
 
-func BuildBackground(in BuildInputs, uuid string) (BackgroundSpec, error) {
+// BuildBackground prepares a background launch. An empty name omits the alias.
+func BuildBackground(in BuildInputs, uuid, name string) (BackgroundSpec, error) {
 	if !validBGUUID(uuid) {
 		return BackgroundSpec{}, fmt.Errorf("expected a full background UUID")
+	}
+
+	if name != "" && !validBGName(name) {
+		return BackgroundSpec{}, fmt.Errorf("invalid background name %q", name)
 	}
 
 	s, err := buildCreateSpec(in)
@@ -70,6 +75,11 @@ func BuildBackground(in BuildInputs, uuid string) (BackgroundSpec, error) {
 
 	s.Name = bgPrefix + uuid
 	s.Labels = []label{{bgUUIDLabel, uuid}, {bgProjectLabel, in.Layout.Main.Name}, {bgShellLabel, in.Shell}}
+
+	if name != "" {
+		s.Labels = append(s.Labels, label{key: bgNameLabel, value: name})
+	}
+
 	s.Argv = []string{"zmx", "attach", bgSession, in.Shell}
 	s.Env = backgroundEnv(in.Env)
 
