@@ -87,12 +87,14 @@ func TestBuildBackgroundName(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, ok := unnamed.create.createOptions().Config.Labels[bgNameLabel]; ok {
-		t.Fatal("unnamed spec has an alias label")
+	if value, ok := unnamed.create.createOptions().Config.Labels[bgNameLabel]; !ok || value != "" {
+		t.Errorf("unnamed alias: value %q, present %t; want an explicit empty label", value, ok)
 	}
 
-	if strings.Contains(unnamed.ShellCommand(), "io.makeslop.bg.name=") {
-		t.Fatal(unnamed.ShellCommand())
+	const assignment = "  --label io.makeslop.bg.name="
+	dry := unnamed.ShellCommand()
+	if strings.Count(dry, assignment) != 1 || !strings.Contains(dry, assignment+" \\\n") {
+		t.Fatalf("unnamed preview must assign the alias label once with an empty value: %s", dry)
 	}
 
 	if _, err := BuildBackground(in, testBGUUID, "Bad"); err == nil {

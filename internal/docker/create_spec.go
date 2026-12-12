@@ -74,10 +74,13 @@ func BuildBackground(in BuildInputs, uuid, name string) (BackgroundSpec, error) 
 	}
 
 	s.Name = bgPrefix + uuid
-	s.Labels = []label{{bgUUIDLabel, uuid}, {bgProjectLabel, in.Layout.Main.Name}, {bgShellLabel, in.Shell}}
 
-	if name != "" {
-		s.Labels = append(s.Labels, label{key: bgNameLabel, value: name})
+	// An explicit empty alias prevents Docker from inheriting one from the image.
+	s.Labels = []label{
+		{key: bgUUIDLabel, value: uuid},
+		{key: bgProjectLabel, value: in.Layout.Main.Name},
+		{key: bgShellLabel, value: in.Shell},
+		{key: bgNameLabel, value: name},
 	}
 
 	s.Argv = []string{"zmx", "attach", bgSession, in.Shell}
