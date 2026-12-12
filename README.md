@@ -71,13 +71,63 @@ a missing local image fails with a "build or pull it" hint (e.g. `docker pull <r
 With [zmx installed inside your image](docs/reference.md#image-contract), run from a registered project:
 
 ```sh
-id=$(makeslop bg run)
-makeslop bg attach "$id"
+makeslop bg run --name backend --attach
 ```
 
-Press **Ctrl-\** to detach and leave your shell or agent running. Run `makeslop bg ls` from anywhere
-on the same Docker daemon to find the UUID again. See the [background command reference](docs/reference.md#bg--background-terminals)
-for `exec`, `stop`, `start`, `restart`, and `remove`.
+`--name` is optional. Detached `bg run` prints the UUID to stdout; with `--attach`, it prints the
+UUID to stderr before attaching. Once the launch succeeds, press **Ctrl-\** to detach and leave
+your shell or agent running. Reconnect later with `makeslop bg attach backend`.
+
+Run `makeslop bg ls` from anywhere to see the UUID and `NAME` of running
+and stopped containers on the selected Docker daemon (`-` means no alias). Use the exact alias or
+full UUID with `bg attach`, `exec`, `stop`, `start`, `restart`, and `remove`. A stopped container keeps
+its alias until it is removed. See the [background command reference](docs/reference.md#bg--background-terminals)
+for details.
+
+### Connect with SSH or Rex
+
+Use your own image with an OpenSSH server that can run as the non-root sandbox user (`user` in
+this example) under the existing sandbox restrictions. Makeslop runs exactly `sshd -i -e` for
+each connection. `sshd` must be on the PATH Docker gives non-interactive execs; adding it only in
+a shell startup file is not enough. Put `sshd_config` at the installed server's default location,
+commonly `/etc/ssh/sshd_config`. If you follow the [ADR's OpenSSH build example](docs/adr/0001-use-docker-exec-for-ssh-to-background-containers.md#dockerfile-example-install-and-run-openssh-as-user),
+its default is `/home/user/.local/openssh/etc/sshd_config`. Add `/home/user/.local/openssh/sbin`
+to the image's `ENV PATH`; do not use the example's illustrative absolute command or `-f` flag
+as the proxy command.
+
+Configure public-key-only authentication. Generate a distinct host key in each container after
+creation, in a container-private directory outside shared caches and project mounts. Provision only
+the client's **public** key in the server's `AuthorizedKeysFile`; keep the private key on the
+client. Do not copy one host key into every image or container.
+
+Add this one-time rule to your own `~/.ssh/config`:
+
+```sshconfig
+Host ms-*
+    User user
+    IdentityFile ~/.ssh/makeslop_ed25519
+    IdentitiesOnly yes
+    ForwardAgent no
+    ProxyCommand "$HOME/.local/bin/makeslop" bg ssh-proxy %h
+```
+
+The explicit path lets Rex for Mac find `makeslop` even when its `PATH` differs from your
+terminal's. If you installed `makeslop` elsewhere, use the path from `command -v makeslop`.
+
+```sh
+ssh ms-backend
+```
+
+`ms-backend` selects alias `backend`. The proxy strips exactly one `ms-`, so `ms-ms-backend`
+selects alias `ms-backend`. Use `ssh ms-<full-uuid>` to connect to an unnamed container. Verify
+the host fingerprint from the intended container through a trusted channel before accepting it.
+If you reuse an alias for a replacement container, expect a different host key: independently
+verify the replacement's fingerprint before updating the old known-host entry. Don't bypass
+OpenSSH's host-key checks.
+
+The proxy uses the Docker SDK and does not require the Docker CLI, SSH agent forwarding, or
+published ports. It needs access to the selected Docker daemon, not a TCP listener in the container.
+Makeslop does not install or configure OpenSSH, provision keys, or edit SSH client configuration.
 
 ## How it works
 

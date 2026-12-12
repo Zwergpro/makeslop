@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/Zwergpro/makeslop/internal/docker"
 	"github.com/Zwergpro/makeslop/internal/projectconfig"
@@ -31,6 +32,7 @@ type backgroundRunner interface {
 	ListBG(context.Context) ([]docker.BGContainer, error)
 	AttachBG(context.Context, string) error
 	ExecBG(context.Context, string, []string) error
+	SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.Writer) error
 	StopBG(context.Context, string) error
 	StartBG(context.Context, string) error
 	RestartBG(context.Context, string) error
@@ -133,6 +135,10 @@ func (s dockerNewErrStub) ListBG(context.Context) ([]docker.BGContainer, error) 
 func (s dockerNewErrStub) AttachBG(context.Context, string) error { return s.err }
 
 func (s dockerNewErrStub) ExecBG(context.Context, string, []string) error { return s.err }
+
+func (s dockerNewErrStub) SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.Writer) error {
+	return s.err
+}
 
 func (s dockerNewErrStub) StopBG(context.Context, string) error { return s.err }
 

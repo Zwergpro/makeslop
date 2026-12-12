@@ -58,9 +58,14 @@ func BuildForeground(in BuildInputs) (ForegroundSpec, error) {
 	return ForegroundSpec{create: s}, nil
 }
 
-func BuildBackground(in BuildInputs, uuid string) (BackgroundSpec, error) {
+// BuildBackground prepares a background launch. An empty name leaves the container unnamed.
+func BuildBackground(in BuildInputs, uuid, name string) (BackgroundSpec, error) {
 	if !validBGUUID(uuid) {
 		return BackgroundSpec{}, fmt.Errorf("expected a full background UUID")
+	}
+
+	if name != "" && !validBGName(name) {
+		return BackgroundSpec{}, fmt.Errorf("invalid background name %q", name)
 	}
 
 	s, err := buildCreateSpec(in)
@@ -69,7 +74,15 @@ func BuildBackground(in BuildInputs, uuid string) (BackgroundSpec, error) {
 	}
 
 	s.Name = bgPrefix + uuid
-	s.Labels = []label{{bgUUIDLabel, uuid}, {bgProjectLabel, in.Layout.Main.Name}, {bgShellLabel, in.Shell}}
+
+	// An explicit empty alias prevents Docker from inheriting one from the image.
+	s.Labels = []label{
+		{key: bgUUIDLabel, value: uuid},
+		{key: bgProjectLabel, value: in.Layout.Main.Name},
+		{key: bgShellLabel, value: in.Shell},
+		{key: bgNameLabel, value: name},
+	}
+
 	s.Argv = []string{"zmx", "attach", bgSession, in.Shell}
 	s.Env = backgroundEnv(in.Env)
 

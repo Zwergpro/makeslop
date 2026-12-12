@@ -25,7 +25,21 @@ func (d *Docker) RunBG(ctx context.Context, s BackgroundSpec) (err error) {
 		return fmt.Errorf("expected a full background UUID")
 	}
 
-	created, err := d.client.ContainerCreate(ctx, s.create.createOptions())
+	opts := s.create.createOptions()
+	name := opts.Config.Labels[bgNameLabel]
+
+	if name != "" {
+		match, findErr := d.findBGName(ctx, name)
+		if findErr != nil {
+			return findErr
+		}
+
+		if match.ID != "" {
+			return fmt.Errorf("background name %q is already in use", name)
+		}
+	}
+
+	created, err := d.client.ContainerCreate(ctx, opts)
 	if err != nil {
 		return bgDaemonError("create", uuid, err)
 	}
@@ -42,6 +56,18 @@ func (d *Docker) RunBG(ctx context.Context, s BackgroundSpec) (err error) {
 			err = errors.Join(err, bgDaemonError("clean up", uuid, rmErr))
 		}
 	}()
+
+	// Docker does not reserve labels, so recheck the alias before starting.
+	if name != "" {
+		match, findErr := d.findBGName(ctx, name)
+		if findErr != nil {
+			return findErr
+		}
+
+		if match.ID != created.ID || match.UUID != uuid {
+			return fmt.Errorf("background name %q does not identify the new container", name)
+		}
+	}
 
 	return d.startBG(ctx, BGContainer{UUID: uuid, ID: created.ID})
 }

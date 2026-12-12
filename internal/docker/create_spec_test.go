@@ -12,7 +12,7 @@ func TestBuildModes_CreateParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bg, err := BuildBackground(in, testBGUUID)
+	bg, err := BuildBackground(in, testBGUUID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +66,42 @@ func TestBuildModes_CreateParity(t *testing.T) {
 	}
 }
 
+func TestBuildBackgroundName(t *testing.T) {
+	in := modeInputs()
+	spec, err := BuildBackground(in, testBGUUID, "backend")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := spec.create.createOptions()
+	if opts.Name != "makeslop-"+testBGUUID || opts.Config.Labels[bgNameLabel] != "backend" {
+		t.Fatal(opts)
+	}
+
+	if strings.Count(spec.ShellCommand(), "io.makeslop.bg.name=backend") != 1 {
+		t.Fatal(spec.ShellCommand())
+	}
+
+	unnamed, err := BuildBackground(in, testBGUUID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if value, ok := unnamed.create.createOptions().Config.Labels[bgNameLabel]; !ok || value != "" {
+		t.Errorf("unnamed alias: value %q, present %t; want an explicit empty label", value, ok)
+	}
+
+	const assignment = "  --label io.makeslop.bg.name="
+	dry := unnamed.ShellCommand()
+	if strings.Count(dry, assignment) != 1 || !strings.Contains(dry, assignment+" \\\n") {
+		t.Fatalf("unnamed preview must assign the alias label once with an empty value: %s", dry)
+	}
+
+	if _, err := BuildBackground(in, testBGUUID, "Bad"); err == nil {
+		t.Fatal("background accepted invalid alias")
+	}
+}
+
 func TestBuildModes_InvalidInput(t *testing.T) {
 	bad := modeInputs()
 	bad.CacheMounts = []Mount{{Type: "unknown", Container: "/data"}}
@@ -83,7 +119,7 @@ func TestBuildModes_InvalidInput(t *testing.T) {
 			t.Errorf("foreground accepted invalid join %+v", root)
 		}
 
-		if _, err := BuildBackground(in, testBGUUID); err == nil {
+		if _, err := BuildBackground(in, testBGUUID, ""); err == nil {
 			t.Errorf("background accepted invalid join %+v", root)
 		}
 	}
@@ -92,11 +128,11 @@ func TestBuildModes_InvalidInput(t *testing.T) {
 		if _, err := BuildForeground(in); err == nil {
 			t.Error("foreground accepted invalid inputs")
 		}
-		if _, err := BuildBackground(in, testBGUUID); err == nil {
+		if _, err := BuildBackground(in, testBGUUID, ""); err == nil {
 			t.Error("background accepted invalid inputs")
 		}
 	}
-	if _, err := BuildBackground(modeInputs(), "bad-uuid"); err == nil {
+	if _, err := BuildBackground(modeInputs(), "bad-uuid", ""); err == nil {
 		t.Error("background accepted invalid UUID")
 	}
 }

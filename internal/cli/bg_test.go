@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,7 +16,10 @@ import (
 	"github.com/Zwergpro/makeslop/internal/docker"
 )
 
-const bgTestUUID = "018009ac-5fec-4c37-891a-244c91beda77"
+const (
+	bgTestUUID       = "018009ac-5fec-4c37-891a-244c91beda77"
+	bgTestAliasLabel = "io.makeslop.bg.name=backend"
+)
 
 type bgCLIProbe struct {
 	*fakeDocker
@@ -27,6 +31,8 @@ type bgCLIProbe struct {
 	ttyErr, errorRun, errorAttach error
 	beforeAttach                  func(string)
 	beforeRun                     func(context.Context)
+	sshTarget                     string
+	sshProxy                      func(context.Context, io.Reader, io.Writer, io.Writer) error
 }
 
 func (p *bgCLIProbe) CheckTTY() error {
@@ -74,6 +80,13 @@ func (p *bgCLIProbe) ExecBG(_ context.Context, id string, argv []string) error {
 	p.argv = slices.Clone(argv)
 
 	return &docker.ExitError{Code: 23}
+}
+
+func (p *bgCLIProbe) SSHProxyBG(ctx context.Context, target string, stdin io.Reader, stdout, stderr io.Writer) error {
+	p.calls = append(p.calls, "ssh-proxy")
+	p.sshTarget = target
+
+	return p.sshProxy(ctx, stdin, stdout, stderr)
 }
 
 func (p *bgCLIProbe) StopBG(_ context.Context, id string) error {
@@ -242,6 +255,36 @@ func TestBGCommands(t *testing.T) {
 			}
 		}
 	})
+	t.Run("named dry run", func(t *testing.T) {
+		base, _, _ := runCacheFixture(t)
+		p := &bgPolicyProbe{bgCLIProbe: &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}}
+		deps := dockerDeps{api: p}
+		out, _, err := runCmdWithDeps(t, base, deps, "bg", "run", "--name", "backend", "-n")
+		if err != nil || len(p.trace) != 0 || !strings.Contains(out, bgTestAliasLabel) {
+			t.Fatalf("preview: stdout=%q trace=%v err=%v", out, p.trace, err)
+		}
+	})
+	t.Run("invalid name dry run", func(t *testing.T) {
+		base, _, _ := runCacheFixture(t)
+		for _, tt := range []struct{ name, flag, want string }{
+			{name: "empty", flag: "--name=", want: "--name must not be empty"},
+			{name: "uppercase", flag: "--name=Backend", want: "invalid background name"},
+			{name: "UUID", flag: "--name=" + bgTestUUID, want: "invalid background name"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				p := &bgPolicyProbe{bgCLIProbe: &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}}
+				deps := dockerDeps{api: p}
+				out, _, err := runCmdWithDeps(t, base, deps, "bg", "run", tt.flag, "-n")
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Fatalf("expected %q, got %v", tt.want, err)
+				}
+
+				if out != "" || len(p.trace) != 0 {
+					t.Fatalf("invalid preview: stdout=%q trace=%v", out, p.trace)
+				}
+			})
+		}
+	})
 	t.Run("creation", func(t *testing.T) {
 		setHomeToTestParent(t)
 		t.Chdir(t.TempDir())
@@ -275,6 +318,21 @@ func TestBGCommands(t *testing.T) {
 			t.Fatalf("two runs %q %q, %v", out, another, err)
 		}
 
+		t.Run("named detached launch", func(t *testing.T) {
+			p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}
+			out, stderr, err := runCmdWithDeps(t, base, dockerDeps{api: p}, "bg", "run", "--name", "backend")
+			if err != nil || !uuidLine.MatchString(out) || stderr != "" || !slices.Equal(p.calls, []string{"run"}) {
+				t.Fatalf("run: %q / %q / %v, %v", out, stderr, err, p.calls)
+			}
+
+			wantName := "makeslop-" + strings.TrimSpace(out)
+			hasDockerName := slices.Contains(previewFlags(p.bgPreview, "--name"), wantName)
+			hasAlias := slices.Contains(previewFlags(p.bgPreview, "--label"), bgTestAliasLabel)
+			if !hasDockerName || !hasAlias {
+				t.Fatalf("background spec does not match launch: %s", p.bgPreview)
+			}
+		})
+
 		p.calls = nil
 		p.errorRun = errors.New("startup failed")
 
@@ -302,7 +360,7 @@ func TestBGCommands(t *testing.T) {
 		p.errorAttach = errors.New("disconnected")
 		cmd := newRootCmdWithDeps(base, deps)
 		var stdout, errbuf bytes.Buffer
-		cmd.SetArgs([]string{"bg", "run", "--attach", "--quiet"})
+		cmd.SetArgs([]string{"bg", "run", "--name", "backend", "--attach", "--quiet"})
 		cmd.SetOut(&stdout)
 		cmd.SetErr(&errbuf)
 		p.beforeAttach = func(id string) {
@@ -315,6 +373,10 @@ func TestBGCommands(t *testing.T) {
 		if !errors.Is(err, p.errorAttach) || !published || !slices.Equal(p.calls, []string{"tty", "run", "attach"}) {
 			t.Fatalf("immediate attach: %v %q %q %v", err, stdout.String(), errbuf.String(), p.calls)
 		}
+
+		if !slices.Contains(previewFlags(p.bgPreview, "--label"), bgTestAliasLabel) {
+			t.Fatalf("missing alias label in attached launch: %s", p.bgPreview)
+		}
 	})
 	t.Run("management without settings", func(t *testing.T) {
 		base := t.TempDir()
@@ -322,30 +384,49 @@ func TestBGCommands(t *testing.T) {
 		writeFile(t, filepath.Join(base, config.SettingsFile), "not-json")
 		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false)}
 		deps := dockerDeps{api: p}
-		out, _, err := runCmdWithDeps(t, base, deps, "bg", "ls")
-		if err != nil || !slices.Equal(strings.Fields(out), []string{"UUID", "PROJECT", "STATE", "IMAGE"}) {
-			t.Fatalf("empty ls: %q, %v", out, err)
-		}
-
-		p.rows = []docker.BGContainer{{UUID: bgTestUUID, Project: "project\nname", State: "exited", Image: "img"}}
-		out, _, err = runCmdWithDeps(t, base, deps, "bg", "ls")
-		hasRow := strings.Contains(out, bgTestUUID) && strings.Contains(out, "project?name") &&
-			strings.Contains(out, "exited")
-		if err != nil || !hasRow {
-			t.Fatalf("ls: %q, %v", out, err)
-		}
-
-		for _, verb := range []string{"start", "stop", "restart", "remove", "attach"} {
-			p.calls = nil
-			out, errText, err := runCmdWithDeps(t, base, deps, "bg", verb, bgTestUUID)
-			silent := out == "" && errText == ""
-			calledTarget := p.uuid == bgTestUUID && slices.Equal(p.calls, []string{verb})
-			if err != nil || !silent || !calledTarget {
-				t.Fatalf("%s: %q %q %v %v", verb, out, errText, err, p.calls)
+		t.Run("list", func(t *testing.T) {
+			wantHeader := []string{"UUID", "NAME", "PROJECT", "STATE", "IMAGE"}
+			out, _, err := runCmdWithDeps(t, base, deps, "bg", "ls")
+			if err != nil || !slices.Equal(strings.Fields(out), wantHeader) {
+				t.Errorf("empty ls: %q, %v", out, err)
 			}
 
-			if _, _, err := runCmdWithDeps(t, base, deps, "bg", verb, bgTestUUID, "extra"); err == nil {
-				t.Fatalf("%s accepted extra args", verb)
+			const unnamedUUID = "a4503e67-d64c-4c13-bbd0-fbad7f52182a"
+			p.rows = []docker.BGContainer{
+				{UUID: bgTestUUID, Name: "backend", Project: "project\nname", State: "exited", Image: "img"},
+				{UUID: unnamedUUID, Project: "project", State: "running", Image: "img"},
+			}
+			out, _, err = runCmdWithDeps(t, base, deps, "bg", "ls")
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if err != nil || len(lines) != 3 {
+				t.Fatalf("ls: %q, %v", out, err)
+			}
+
+			header, named, unnamed := lines[0], lines[1], lines[2]
+			if !slices.Equal(strings.Fields(header), wantHeader) {
+				t.Errorf("header: %q", header)
+			}
+
+			wantNamed := []string{bgTestUUID, "backend", "project?name", "exited", "img"}
+			wantUnnamed := []string{unnamedUUID, "-", "project", "running", "img"}
+			if !slices.Equal(strings.Fields(named), wantNamed) || !slices.Equal(strings.Fields(unnamed), wantUnnamed) {
+				t.Fatalf("named: %q; unnamed: %q", named, unnamed)
+			}
+		})
+
+		for _, target := range []string{bgTestUUID, "backend"} {
+			for _, verb := range []string{"start", "stop", "restart", "remove", "attach"} {
+				p.calls = nil
+				out, errText, err := runCmdWithDeps(t, base, deps, "bg", verb, target)
+				silent := out == "" && errText == ""
+				calledTarget := p.uuid == target && slices.Equal(p.calls, []string{verb})
+				if err != nil || !silent || !calledTarget {
+					t.Fatalf("%s %s: %q %q %v %v", verb, target, out, errText, err, p.calls)
+				}
+
+				if _, _, err := runCmdWithDeps(t, base, deps, "bg", verb, target, "extra"); err == nil {
+					t.Fatalf("%s %s accepted extra args", verb, target)
+				}
 			}
 		}
 
@@ -358,13 +439,23 @@ func TestBGCommands(t *testing.T) {
 			var out, stderr bytes.Buffer
 			cmd := append([]string{"bg", "exec", bgTestUUID}, tt.args...)
 			code := runWithExitCodeAndDeps(base, &out, &stderr, deps, cmd)
-			if code != 23 || !slices.Equal(p.argv, tt.want) {
-				t.Fatalf("exec %v: code %d argv %v stderr %q", tt.args, code, p.argv, stderr.String())
+			if code != 23 || p.uuid != bgTestUUID || !slices.Equal(p.argv, tt.want) {
+				t.Fatalf("exec %v: code %d target %q argv %v stderr %q", tt.args, code, p.uuid, p.argv, stderr.String())
 			}
 		}
 
-		if _, _, err := runCmdWithDeps(t, base, deps, "bg", "exec", "--", bgTestUUID); err == nil {
-			t.Fatal("accepted delimiter before UUID")
+		var out, stderr bytes.Buffer
+		args := []string{"bg", "exec", "backend", "--", "prog", "--name", "value"}
+		code := runWithExitCodeAndDeps(base, &out, &stderr, deps, args)
+		if code != 23 || p.uuid != "backend" || !slices.Equal(p.argv, []string{"prog", "--name", "value"}) {
+			t.Fatal(code, p.uuid, p.argv)
+		}
+
+		for _, target := range []string{bgTestUUID, "backend"} {
+			_, _, err := runCmdWithDeps(t, base, deps, "bg", "exec", "--", target)
+			if err == nil || !strings.Contains(err.Error(), "UUID or name must precede '--'") {
+				t.Fatalf("exec delimiter before %q: %v", target, err)
+			}
 		}
 
 		bad := dockerDeps{api: dockerNewErrStub{errors.New("docker config failed")}}
@@ -375,6 +466,169 @@ func TestBGCommands(t *testing.T) {
 
 		if _, _, err := runCmdWithDeps(t, base, bad, "bg", "ls"); err == nil {
 			t.Fatal("missing daemon error")
+		}
+	})
+}
+
+func TestBGSSHProxy(t *testing.T) {
+	base := t.TempDir()
+	project := t.TempDir()
+	t.Chdir(project)
+	writeFile(t, filepath.Join(base, config.SettingsFile), "not-json")
+	writeFile(t, ".makeslop.yaml", "networks: [")
+
+	newProbe := func() *bgPolicyProbe {
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true), ttyErr: docker.ErrNoTTY}
+
+		return &bgPolicyProbe{bgCLIProbe: p}
+	}
+
+	t.Run("target and streams", func(t *testing.T) {
+		for _, tt := range []struct {
+			name, host, target string
+			quiet              bool
+			status             int
+		}{
+			{name: "alias", host: "ms-backend", target: "backend"},
+			{name: "strip one prefix", host: "ms-ms-backend", target: "ms-backend", quiet: true, status: 23},
+			{name: "full UUID", host: "ms-" + bgTestUUID, target: bgTestUUID},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				request := []byte{0x00, 0x80, '\r', '\n', 0xff}
+				reply := []byte{0xff, 0x00, '\n', 0xfe}
+				in := bytes.NewReader(request)
+				var out, stderr bytes.Buffer
+
+				p := newProbe()
+				p.sshProxy = func(_ context.Context, stdin io.Reader, stdout, diagnostic io.Writer) error {
+					if stdin != in || stdout != &out || diagnostic != &stderr {
+						t.Fatal("Cobra streams were not passed directly to the proxy")
+					}
+
+					got, err := io.ReadAll(stdin)
+					if err != nil || !bytes.Equal(got, request) {
+						t.Fatalf("stdin: got %x, err %v", got, err)
+					}
+
+					_, _ = stdout.Write(reply)
+					_, _ = io.WriteString(diagnostic, "diagnostic\n")
+
+					if tt.status != 0 {
+						return &docker.ExitError{Code: tt.status}
+					}
+
+					return nil
+				}
+
+				args := []string{"bg", "ssh-proxy", tt.host}
+				if tt.quiet {
+					args = append(args, "--quiet")
+				}
+
+				cmd := newRootCmdWithDeps(base, dockerDeps{api: p})
+				cmd.SetArgs(args)
+				cmd.SetIn(in)
+				cmd.SetOut(&out)
+				cmd.SetErr(&stderr)
+				code := exitCodeFromError(cmd.ExecuteContext(t.Context()), &stderr)
+
+				if p.sshTarget != tt.target || !slices.Equal(p.calls, []string{"ssh-proxy"}) {
+					t.Fatalf("target %q, calls %v; want %q and one ssh-proxy call", p.sshTarget, p.calls, tt.target)
+				}
+
+				if len(p.trace) != 0 || p.Started || len(p.ContainersInspected) != 0 {
+					t.Fatalf("unexpected launch or preflight: %v, %v, %v", p.trace, p.Started, p.ContainersInspected)
+				}
+
+				if code != tt.status || !bytes.Equal(out.Bytes(), reply) || stderr.String() != "diagnostic\n" {
+					t.Fatalf("code %d, stdout %x, stderr %q", code, out.Bytes(), stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("reject invalid arguments without output or Docker calls", func(t *testing.T) {
+		for _, tt := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{name: "empty suffix", args: []string{"ms-"}, want: "ms-"},
+			{name: "missing prefix", args: []string{"backend"}, want: "ms-"},
+			{name: "no args", want: "accepts 1 arg"},
+			{name: "extra arg", args: []string{"ms-backend", "extra"}, want: "accepts 1 arg"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				p := newProbe()
+				p.sshProxy = func(context.Context, io.Reader, io.Writer, io.Writer) error {
+					t.Fatal("invalid arguments reached the proxy")
+
+					return nil
+				}
+				args := append([]string{"bg", "ssh-proxy"}, tt.args...)
+				out, stderr, err := runCmdWithDeps(t, base, dockerDeps{api: p}, args...)
+				if err == nil || !strings.Contains(err.Error(), tt.want) || out != "" || stderr != "" {
+					t.Fatalf("stdout %q, stderr %q, error %v; want %q", out, stderr, err, tt.want)
+				}
+
+				if len(p.calls) != 0 || len(p.trace) != 0 {
+					t.Fatalf("unexpected Docker calls: %v; preflight %v", p.calls, p.trace)
+				}
+
+				if p.Started || len(p.ContainersInspected) != 0 {
+					t.Fatalf("unexpected launch or container inspection: %v, %v", p.Started, p.ContainersInspected)
+				}
+			})
+		}
+	})
+
+	t.Run("daemon init failure", func(t *testing.T) {
+		initErr := errors.New("docker config failed")
+		deps := dockerDeps{api: dockerNewErrStub{initErr}}
+		var out, stderr bytes.Buffer
+		code := runWithExitCodeAndDeps(base, &out, &stderr, deps, []string{"bg", "ssh-proxy", "ms-backend", "--quiet"})
+		if code != 1 || out.Len() != 0 || stderr.String() != "makeslop: docker config failed\n" {
+			t.Fatalf("code %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+		}
+	})
+
+	t.Run("failed lookup does not fall back", func(t *testing.T) {
+		lookupErr := errors.New("background target not found")
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}
+		p.sshProxy = func(context.Context, io.Reader, io.Writer, io.Writer) error {
+			return lookupErr
+		}
+		out, stderr, err := runCmdWithDeps(t, base, dockerDeps{api: p}, "bg", "ssh-proxy", "ms-ms-backend")
+		if err != lookupErr || out != "" || stderr != "" {
+			t.Fatalf("stdout %q, stderr %q, error %v", out, stderr, err)
+		}
+
+		if p.sshTarget != "ms-backend" || !slices.Equal(p.calls, []string{"ssh-proxy"}) {
+			t.Fatalf("target %q, calls %v", p.sshTarget, p.calls)
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}
+		p.sshProxy = func(got context.Context, _ io.Reader, _, _ io.Writer) error {
+			cancel()
+			if got != ctx {
+				t.Error("command context was not passed directly to the proxy")
+			}
+
+			return got.Err()
+		}
+		cmd := newRootCmdWithDeps(base, dockerDeps{api: p})
+		cmd.SetArgs([]string{"bg", "ssh-proxy", "ms-backend"})
+		var out, stderr bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&stderr)
+
+		if err := cmd.ExecuteContext(ctx); err != context.Canceled || out.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("stdout %q, stderr %q, error %v", out.String(), stderr.String(), err)
 		}
 	})
 }
