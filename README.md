@@ -71,13 +71,16 @@ a missing local image fails with a "build or pull it" hint (e.g. `docker pull <r
 With [zmx installed inside your image](docs/reference.md#image-contract), run from a registered project:
 
 ```sh
-id=$(makeslop bg run)
-makeslop bg attach "$id"
+id=$(makeslop bg run --name backend)
+makeslop bg attach backend
 ```
 
-Press **Ctrl-\** to detach and leave your shell or agent running. Run `makeslop bg ls` from anywhere
-on the same Docker daemon to find the UUID again. See the [background command reference](docs/reference.md#bg--background-terminals)
-for `exec`, `stop`, `start`, `restart`, and `remove`.
+`--name` is optional; `bg run` still prints the UUID. Press **Ctrl-\** to detach and leave your
+shell or agent running. Run `makeslop bg ls` from anywhere to see the UUID and `NAME` of running
+and stopped containers on the selected Docker daemon (`-` means no alias). Use the exact alias or
+full UUID with `bg attach`, `exec`, `stop`, `start`, `restart`, and `remove`. A stopped container keeps
+its alias until it is removed. See the [background command reference](docs/reference.md#bg--background-terminals)
+for details.
 
 ## How it works
 

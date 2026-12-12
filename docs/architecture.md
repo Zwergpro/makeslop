@@ -38,9 +38,27 @@ The CLI uses the consumer-side `dockerAPI` interface in `internal/cli/deps.go`. 
 
 ### Background identity and lifecycle
 
-`internal/cli/bg.go` reuses foreground preparation. For a preview it supplies an example UUID; for execution it generates a fresh v4 UUID. `BuildBackground` sets the final zmx command and reserved environment directly, without constructing a foreground spec. The create request names the container `makeslop-<uuid>`, labels it with the UUID, project, and shell, and disables auto-removal. `lookupBG` in `internal/docker/bg_identity.go` requires the name and UUID label to agree before acting on the daemon's container ID.
+`internal/cli/bg.go` reuses foreground preparation. For a preview it supplies an example UUID; for
+execution it generates a fresh v4 UUID. `BuildBackground` sets the final zmx command and reserved
+environment directly, without constructing a foreground spec. The create request names the
+container `makeslop-<uuid>`, labels it with the UUID, project, and shell, and disables auto-removal.
+The optional alias is stored in the `io.makeslop.bg.name` label on the same container, not in a host
+registry.
 
-`RunBG` in `internal/docker/bg_lifecycle.go` does not treat a successful Docker start as a ready terminal: it waits for the `agent` zmx session and attempts to remove the newly created container if startup fails. After readiness, CLI prints the UUID to stdout for detached runs. With `--attach`, it prints the UUID to stderr before attaching, even under `--quiet`, so the user can reconnect if attachment fails.
+`lookupBG` in `internal/docker/bg_identity.go` inspects a full UUID directly by Docker name. Alias
+targets use an exact label lookup on the selected daemon, including stopped containers. The lookup
+must find exactly one match, and inspection must confirm its Docker name, UUID label, alias, and
+Docker ID before an operation can act on that ID. Ambiguity or a changed identity causes the lookup
+to fail.
+
+`RunBG` in `internal/docker/bg_lifecycle.go` checks alias availability before creation, then checks
+again that the new container is the only match before starting it. Docker labels do not reserve
+aliases atomically. If the second check fails, cleanup targets only the newly created Docker ID.
+
+`RunBG` does not treat a successful Docker start as a ready terminal: it waits for the `agent` zmx
+session and attempts to remove the newly created container if startup fails. After readiness, the
+CLI prints the UUID to stdout for detached runs. With `--attach`, it prints the UUID to stderr
+before attaching by UUID, even under `--quiet`, so the user can reconnect if attachment fails.
 
 `AttachBG` joins the named terminal via Docker exec; `ExecBG` starts an independent interactive process. Stopping preserves the container and its writable layer, restarting reuses that container, and explicit removal requires it to be stopped.
 

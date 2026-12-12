@@ -42,6 +42,7 @@ func newBGCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.
 func newBGRunCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.Command {
 	var (
 		opts   launchOptions
+		name   string
 		attach bool
 	)
 
@@ -50,13 +51,26 @@ func newBGRunCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cob
 		Short: "Start a persistent background terminal for this workspace",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if name == "" && cmd.Flags().Changed("name") {
+				return errors.New("--name must not be empty")
+			}
+
 			opts.Quiet, _ = cmd.Flags().GetBool("quiet")
 
-			return runBG(cmd, ws, baseDir, opts, attach, deps)
+			return runBG(
+				cmd,
+				ws,
+				baseDir,
+				opts,
+				name,
+				attach,
+				deps,
+			)
 		},
 	}
 
 	bindLaunchFlags(cmd, &opts)
+	cmd.Flags().StringVar(&name, "name", "", "give the background container an alias")
 	cmd.Flags().BoolVar(&attach, "attach", false, "attach to the terminal after starting it")
 
 	return cmd
@@ -67,6 +81,7 @@ func runBG(
 	ws *workspace.Workspaces,
 	baseDir string,
 	opts launchOptions,
+	name string,
 	attach bool,
 	deps dockerDeps,
 ) error {
@@ -80,10 +95,11 @@ func runBG(
 		id = uuid.NewV4().String()
 	}
 
-	spec, err := docker.BuildBackground(launch.Inputs, id, "")
+	spec, err := docker.BuildBackground(launch.Inputs, id, name)
 	if err != nil {
 		return err
 	}
+
 	if opts.DryRun {
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), "# Example UUID; no container was created.\n"+spec.ShellCommand())
 
@@ -127,13 +143,19 @@ func runBGList(cmd *cobra.Command, deps dockerDeps) error {
 	}
 
 	out := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(out, "UUID\tPROJECT\tSTATE\tIMAGE")
+	fmt.Fprintln(out, "UUID\tNAME\tPROJECT\tSTATE\tIMAGE")
 
 	for _, row := range rows {
+		name := safeBGCell(row.Name)
+		if name == "" {
+			name = "-"
+		}
+
 		fmt.Fprintf(
 			out,
-			"%s\t%s\t%s\t%s\n",
+			"%s\t%s\t%s\t%s\t%s\n",
 			row.UUID,
+			name,
 			safeBGCell(row.Project),
 			safeBGCell(row.State),
 			safeBGCell(row.Image),
@@ -155,7 +177,7 @@ func safeBGCell(s string) string {
 
 func bgTargetCmd(verb, help string, action func(context.Context, string) error) *cobra.Command {
 	return &cobra.Command{
-		Use:   verb + " <uuid>",
+		Use:   verb + " <uuid|name>",
 		Short: help,
 		Args:  cobra.ExactArgs(1),
 		RunE:  func(cmd *cobra.Command, args []string) error { return bgTTYError(action(cmd.Context(), args[0])) },
@@ -164,12 +186,12 @@ func bgTargetCmd(verb, help string, action func(context.Context, string) error) 
 
 func newBGExecCmd(deps dockerDeps) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "exec <uuid> [--] [command [args...]]",
+		Use:   "exec <uuid|name> [--] [command [args...]]",
 		Short: "Run a separate interactive process in a background container",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.ArgsLenAtDash() == 0 {
-				return fmt.Errorf("background UUID must precede '--'")
+				return errors.New("background UUID or name must precede '--'")
 			}
 
 			argv := args[1:]
@@ -181,7 +203,7 @@ func newBGExecCmd(deps dockerDeps) *cobra.Command {
 		},
 	}
 
-	// After the UUID, flags and any additional -- belong to the child process.
+	// After the UUID or name, flags and any additional -- belong to the child process.
 	cmd.Flags().SetInterspersed(false)
 
 	return cmd

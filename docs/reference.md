@@ -84,7 +84,8 @@ container's network is set by `network_mode` / `networks` — see
 
 ### bg — background terminals
 
-From a registered project, run `id=$(makeslop bg run)` and then `makeslop bg attach "$id"`.
+From a registered project, run `id=$(makeslop bg run --name backend)` and then
+`makeslop bg attach backend` (or `makeslop bg attach "$id"`).
 The configured `shell` opens in zmx in the main project's workdir. Launch your agent from that
 shell. Press **Ctrl-\** with the default zmx bindings, or close the host terminal, to disconnect
 without ending the session. Attaching again returns to the same shell and whatever is running in it.
@@ -92,30 +93,38 @@ Multiple attached clients share the same input and output.
 
 | Command | Behavior |
 |---|---|
-| `bg run [--attach]` | Create a new container and wait for the zmx terminal to be ready. By default stdout is exactly the UUID and a newline. `--attach` connects immediately and prints the UUID to stderr before terminal output, even with `--quiet`. |
-| `bg ls` | List running and stopped background containers on the selected daemon, newest first, with `UUID`, `PROJECT`, `STATE`, and `IMAGE`. |
-| `bg attach <uuid>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
-| `bg exec <uuid> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
-| `bg stop <uuid>` | Stop the container and end its processes; keep it listed. Already stopped is a no-op. |
-| `bg start <uuid>` | Start a stopped container and open a fresh shell. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
-| `bg restart <uuid>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
-| `bg remove <uuid>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
+| `bg run [--name <alias>] [--attach]` | Create a new container, optionally with an alias, and wait for the zmx terminal to be ready. By default stdout is exactly the UUID and a newline. `--attach` connects immediately and prints the UUID to stderr before terminal output, even with `--quiet`. |
+| `bg ls` | List running and stopped background containers on the selected daemon, newest first, with `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE`. `NAME` is `-` for unnamed containers. |
+| `bg attach <uuid\|name>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
+| `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
+| `bg stop <uuid\|name>` | Stop the container and end its processes; keep it listed. Already stopped is a no-op. |
+| `bg start <uuid\|name>` | Start a stopped container and open a fresh shell. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
+| `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
+| `bg remove <uuid\|name>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
 
-Accepts full UUIDs; raw Docker names, Docker IDs, or shortened UUIDs are not accepted. Management
-commands work outside the project. Only `attach`, `exec`, and real `run --attach` require a TTY.
-Successful `stop`, `start`, `restart`, and `remove` print nothing to stdout.
-For `bg exec`, place makeslop flags before the UUID; arguments after it are passed to the command.
+An alias must be 1–60 lowercase ASCII letters, digits, or hyphens and must start and end with a
+letter or digit. Explicitly empty and UUID-shaped names are invalid. An alias belongs to one
+container on the selected daemon, even while stopped. Removing the container frees the alias.
+
+Management commands work outside the project. Targets must match an exact alias or a full UUID;
+there are no partial matches or implicit project aliases. Docker names and IDs aren't used as
+targets. An ambiguous alias is rejected; use the full UUID from `bg ls` to select the container.
+Only `attach`, `exec`, and real `run --attach` require a TTY. Successful `stop`, `start`, `restart`,
+and `remove` print nothing to stdout. For `bg exec`, place makeslop flags before the UUID or name;
+arguments after the target, with an optional `--` separator, are passed to the command.
 
 `bg run` accepts the same `--image`, `--join`, `--out-of-home`, and `--dry-run` options as `run`.
 Dry runs do not connect to Docker, create a cache, or attach. They show a Docker command with an
-example name, not a live UUID. New background containers use the same sandbox and mount policy
-as foreground containers.
+example UUID and validate and display the alias label if `--name` is supplied. They do not check
+alias availability. New background containers use the same sandbox and mount policy as foreground
+containers.
 
 Exiting the persistent **shell** stops the container; exiting an agent launched from it returns
 to that shell. Start and restart reuse the original mounts, environment, and secret masks. They
 **do not rescan files or read new configuration**. Stop the old container and run `bg run` again to
-apply changed policy or mask newly added secrets. Attach and detach do not make state survive a
-container stop. See [background session security](security.md#background-sessions).
+apply changed policy or mask newly added secrets. To reuse an alias for the new container, remove the
+old container first. Attach and detach do not make state survive a container stop. See
+[background session security](security.md#background-sessions).
 
 ---
 
@@ -621,8 +630,8 @@ those for joins. It also validates cache mounts: a missing static source or a co
 fails the preview, but missing managed cache directories are not created. Dry runs skip Docker
 daemon, image, and network preflight.
 
-Without joins, output is a backslash-continued `docker run` command. For `bg run`, the name and
-UUID label use an example UUID, not the ID of a session you can attach to. With joins,
+Without joins, output is a backslash-continued `docker run` command. For `bg run`, the Docker name
+and UUID label use an example UUID, not the ID of a session you can attach to. With joins,
 blank lines and `# --- project: … ---` / `# --- join: … ---` comments separate mount groups.
 Those comments break shell continuation, so joined output is for inspection only. Control
 characters in labels are replaced with `?`.
