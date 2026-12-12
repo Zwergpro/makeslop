@@ -108,11 +108,23 @@ same input and output.
 | `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
 | `bg remove <uuid\|name>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
 
-By default, `bg ls` shows `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE` across all projects.
-It uses `-` for unnamed containers and sorts newest by creation time first, then by UUID
-(ascending) for ties.
-Use `bg ls -a` (`--all`) for the previous all-states listing, or `bg ls -aq` to print only full
-UUIDs, one per line. `-q` (`--ids`) changes the output; global `--quiet` does not change stdout.
+By default, `bg ls` lists running containers across all projects, newest by creation time first,
+then by UUID (ascending) for ties. Use `bg ls -a` (`--all`) for the previous all-states listing,
+or `bg ls -aq` to print only full UUIDs, one per line. Global `--quiet` does not change stdout.
+
+| Output option | Output per match | No matches |
+|---|---|---|
+| Default or `--format table` | Aligned `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE` columns | Header only |
+| `-q`, `--ids` | Full makeslop UUID and newline, no header | Empty stdout |
+| `--format json` | JSON Lines: one JSON object per line, not an array | Empty stdout |
+| `--format TEMPLATE` | One Go `text/template` rendering followed by a newline, no automatic header | Empty stdout |
+
+JSON and templates expose only `UUID`, `Name`, `Project`, `State`, and `Image`, all strings.
+`Name` is empty for unnamed containers; `-` is only a table placeholder. The table replaces
+control characters with `?`; JSON escapes them and templates receive the original values.
+For example, `makeslop bg ls --format '{{.UUID}} {{.Name}}'` prints the UUID and alias for each match.
+An explicit `--format` cannot be empty or combined with `-q` (`--ids`), even for `--format table`.
+A valid query with no matches succeeds.
 
 Repeat `--status STATE` or `-f status=STATE` to select states. These forms combine, override the
 running-only default, and narrow `--all`. Valid states are `created`, `running`, `paused`,

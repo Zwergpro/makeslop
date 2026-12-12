@@ -21,10 +21,10 @@ type bgListQuery struct {
 
 func newBGListCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.Command {
 	var (
-		all, latest, current bool
-		last                 int
-		filterArgs, statuses []string
-		output               bgListOutput
+		all, latest, current, ids bool
+		last                      int
+		filterArgs, statuses      []string
+		format                    string
 	)
 
 	cmd := &cobra.Command{
@@ -40,7 +40,10 @@ An explicit status selection narrows results even with -a. Without a status sele
 Repeat --filter KEY=VALUE to add case-sensitive literal filters. Values for one key
 are combined with OR; different keys are combined with AND. Keys are name (alias substring),
 project (exact label), status (same as --status), image (exact reference), and id (makeslop UUID prefix).
-Valid states: created, running, paused, restarting, removing, exited, dead.`,
+Valid states: created, running, paused, restarting, removing, exited, dead.
+
+Use --format table (default), json (one object per line), or a Go template such as '{{.UUID}} {{.Name}}'.
+Do not combine --format with -q or --ids.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cmd.Flags().Changed("last") && last <= 0 {
@@ -48,6 +51,11 @@ Valid states: created, running, paused, restarting, removing, exited, dead.`,
 			}
 
 			filters, err := parseBGFilters(filterArgs, statuses)
+			if err != nil {
+				return err
+			}
+
+			output, err := parseBGListOutput(ids, format, cmd.Flags().Changed("format"))
 			if err != nil {
 				return err
 			}
@@ -88,11 +96,12 @@ Valid states: created, running, paused, restarting, removing, exited, dead.`,
 	flags := cmd.Flags()
 	flags.BoolVarP(&all, "all", "a", false, "include all states unless a status filter is given")
 	flags.BoolVar(&current, "current", false, "restrict to the current registered workspace's project label")
-	flags.BoolVarP(&output.ids, "ids", "q", false, "print only full makeslop UUIDs")
+	flags.BoolVarP(&ids, "ids", "q", false, "print only full makeslop UUIDs")
 	flags.BoolVarP(&latest, "latest", "l", false, "list only the newest match")
 	flags.IntVarP(&last, "last", "n", 0, "list at most this many newest matches (positive integer)")
 	flags.StringArrayVarP(&filterArgs, "filter", "f", nil, "filter by KEY=VALUE (repeatable)")
 	flags.StringArrayVar(&statuses, "status", nil, "filter by Docker state (repeatable)")
+	flags.StringVar(&format, "format", "table", "output format: table, json (JSON Lines), or a Go template")
 	cmd.MarkFlagsMutuallyExclusive("latest", "last")
 
 	return cmd

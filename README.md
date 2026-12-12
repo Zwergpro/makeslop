@@ -83,6 +83,7 @@ Run `makeslop bg ls` from anywhere to list running containers on the selected Do
 `makeslop bg ls -aq` prints only full UUIDs, one per line. Use `-f KEY=VALUE` to filter (OR within a
 key, AND across keys), then `-l` for the newest match or `-n N` for up to N matches. Either limit
 includes all states unless you select a state with `--status` or `-f status=STATE`.
+For scripts, `makeslop bg ls --format json` prints one JSON object per line.
 
 Use the exact alias or full UUID with `bg attach`, `exec`, `stop`, `start`, `restart`, and `remove`.
 Use `bg ls -a` to find stopped containers that still hold their aliases. See the
