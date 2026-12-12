@@ -5,10 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/Zwergpro/makeslop/internal/config"
 	"github.com/Zwergpro/makeslop/internal/docker"
@@ -292,6 +296,116 @@ func TestBGPruneConfirmation(t *testing.T) {
 			t.Fatal(err, p.lifecycleActions, stdout.String())
 		}
 	})
+}
+
+func TestBGPruneConfirmationCancelFile(t *testing.T) {
+	for _, tt := range []struct{ name, reply string }{
+		{name: "idle pipe"},
+		{name: "partial line", reply: "yes"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			in, reply, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			p := &bgCLIProbe{
+				fakeDocker: newFakeDocker(0, false),
+				rows:       []docker.BGContainer{{UUID: bgTestUUID, ID: "daemon-id", State: "exited"}},
+			}
+			prompted := make(chan struct{})
+			stderr := bgPruneTestWriter(func(buf []byte) (int, error) {
+				if bytes.Contains(buf, []byte("[y/N]")) {
+					close(prompted)
+				}
+
+				return len(buf), nil
+			})
+			base := t.TempDir()
+			var stdout bytes.Buffer
+			var pruneErr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				pruneErr = runBGPruneTest(ctx, base, p, in, &stdout, stderr)
+			}()
+
+			defer func() {
+				// Release the read even when the cancellation assertion fails.
+				_ = reply.Close()
+				<-done
+			}()
+
+			select {
+			case <-prompted:
+			case <-done:
+				t.Fatalf("prune exited before prompting: %v", pruneErr)
+			case <-time.After(time.Second):
+				t.Fatal("prune did not prompt")
+			}
+
+			if tt.reply != "" {
+				if _, err := reply.WriteString(tt.reply); err != nil {
+					t.Fatal(err)
+				}
+
+				waitBGPrunePartialRead(t, in)
+			}
+
+			cancel()
+
+			select {
+			case <-done:
+				if !errors.Is(pruneErr, context.Canceled) || len(p.lifecycleActions) != 0 || stdout.Len() != 0 {
+					t.Fatal(pruneErr, p.lifecycleActions, stdout.String())
+				}
+			case <-time.After(time.Second):
+				t.Fatal("prune did not cancel while stdin remained open")
+			}
+
+			if _, err := in.Stat(); err != nil {
+				t.Fatalf("prune did not leave stdin open: %v", err)
+			}
+		})
+	}
+}
+
+func waitBGPrunePartialRead(t *testing.T, in *os.File) {
+	t.Helper()
+	conn, err := in.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for the partial reply to be consumed so this exercises the second read.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var ready int
+		var pollErr error
+		err := conn.Control(func(fd uintptr) {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			ready, pollErr = unix.Poll(fds, 0)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if pollErr == nil && ready == 0 {
+			return
+		}
+
+		if pollErr != nil && pollErr != unix.EINTR {
+			t.Fatal(pollErr)
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	t.Fatal("prune did not read the partial reply")
 }
 
 func runBGPruneTest(

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 
 	"github.com/Zwergpro/makeslop/internal/docker"
 	"github.com/Zwergpro/makeslop/internal/workspace"
@@ -56,7 +58,7 @@ func newBGPruneCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *c
 			}
 
 			if !force {
-				confirmed, err := confirmBGPrune(cmd.InOrStdin(), cmd.ErrOrStderr(), rows)
+				confirmed, err := confirmBGPrune(ctx, cmd.InOrStdin(), cmd.ErrOrStderr(), rows)
 				if err != nil {
 					return fmt.Errorf("confirm prune: %w", err)
 				}
@@ -76,7 +78,7 @@ func newBGPruneCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *c
 	return cmd
 }
 
-func confirmBGPrune(in io.Reader, out io.Writer, rows []docker.BGContainer) (bool, error) {
+func confirmBGPrune(ctx context.Context, in io.Reader, out io.Writer, rows []docker.BGContainer) (bool, error) {
 	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	if _, err := fmt.Fprintln(table, "UUID\tNAME\tPROJECT\tSTATE"); err != nil {
 		return false, err
@@ -109,6 +111,10 @@ func confirmBGPrune(in io.Reader, out io.Writer, rows []docker.BGContainer) (boo
 		return false, err
 	}
 
+	if file, ok := in.(*os.File); ok {
+		in = bgPruneFileReader{ctx: ctx, file: file}
+	}
+
 	reply, err := bufio.NewReader(in).ReadString('\n')
 	finalReply := errors.Is(err, io.EOF) && reply != ""
 	if err != nil && !finalReply {
@@ -118,6 +124,51 @@ func confirmBGPrune(in io.Reader, out io.Writer, rows []docker.BGContainer) (boo
 	reply = strings.TrimSpace(reply)
 
 	return strings.EqualFold(reply, "y") || strings.EqualFold(reply, "yes"), nil
+}
+
+// bgPruneFileReader polls before each read, including after a partial line, without changing file flags.
+type bgPruneFileReader struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (r bgPruneFileReader) Read(p []byte) (int, error) {
+	const pollIntervalMillis = 50
+
+	conn, err := r.file.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+
+		var ready int
+		var pollErr error
+		err := conn.Control(func(fd uintptr) {
+			fds := [...]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			ready, pollErr = unix.Poll(fds[:], pollIntervalMillis)
+		})
+		if err != nil {
+			return 0, err
+		}
+
+		if pollErr != nil && pollErr != unix.EINTR {
+			return 0, pollErr
+		}
+
+		if ready <= 0 {
+			continue
+		}
+
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+
+		return r.file.Read(p)
+	}
 }
 
 func pruneBGRows(ctx context.Context, out io.Writer, api backgroundRunner, rows []docker.BGContainer) error {
