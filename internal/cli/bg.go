@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"text/tabwriter"
-	"unicode"
 	"uuid"
 
 	"github.com/spf13/cobra"
@@ -22,12 +20,7 @@ func newBGCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.
 
 	cmd.AddCommand(
 		newBGRunCmd(ws, baseDir, deps),
-		&cobra.Command{
-			Use:   "ls",
-			Short: "List running and stopped background containers",
-			Args:  cobra.NoArgs,
-			RunE:  func(cmd *cobra.Command, _ []string) error { return runBGList(cmd, deps) },
-		},
+		newBGListCmd(ws, baseDir, deps),
 		bgTargetCmd("attach", "Reconnect to a background terminal", deps.api.AttachBG),
 		newBGExecCmd(deps),
 		newBGSSHProxyCmd(deps),
@@ -132,48 +125,6 @@ func runBG(
 	}
 
 	return bgTTYError(deps.api.AttachBG(cmd.Context(), id))
-}
-
-func runBGList(cmd *cobra.Command, deps dockerDeps) error {
-	ctx, cancel := docker.WithPreflightTimeout(cmd.Context())
-	defer cancel()
-
-	rows, err := deps.api.ListBG(ctx)
-	if err != nil {
-		return err
-	}
-
-	out := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(out, "UUID\tNAME\tPROJECT\tSTATE\tIMAGE")
-
-	for _, row := range rows {
-		name := safeBGCell(row.Name)
-		if name == "" {
-			name = "-"
-		}
-
-		fmt.Fprintf(
-			out,
-			"%s\t%s\t%s\t%s\t%s\n",
-			row.UUID,
-			name,
-			safeBGCell(row.Project),
-			safeBGCell(row.State),
-			safeBGCell(row.Image),
-		)
-	}
-
-	return out.Flush()
-}
-
-func safeBGCell(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return '?'
-		}
-
-		return r
-	}, s)
 }
 
 func bgTargetCmd(verb, help string, action func(context.Context, string) error) *cobra.Command {

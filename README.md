@@ -78,11 +78,16 @@ makeslop bg run --name backend --attach
 UUID to stderr before attaching. Once the launch succeeds, press **Ctrl-\** to detach and leave
 your shell or agent running. Reconnect later with `makeslop bg attach backend`.
 
-Run `makeslop bg ls` from anywhere to see the UUID and `NAME` of running
-and stopped containers on the selected Docker daemon (`-` means no alias). Use the exact alias or
-full UUID with `bg attach`, `exec`, `stop`, `start`, `restart`, and `remove`. A stopped container keeps
-its alias until it is removed. See the [background command reference](docs/reference.md#bg--background-terminals)
-for details.
+Run `makeslop bg ls` from anywhere to list running containers on the selected Docker daemon
+(`-` means no alias). To get the previous all-states listing, use `makeslop bg ls -a`;
+`makeslop bg ls -aq` prints only full UUIDs, one per line. Use `-f KEY=VALUE` to filter (OR within a
+key, AND across keys), then `-l` for the newest match or `-n N` for up to N matches. Either limit
+includes all states unless you select a state with `--status` or `-f status=STATE`.
+For scripts, `makeslop bg ls --format json` prints one JSON object per line.
+
+Use the exact alias or full UUID with `bg attach`, `exec`, `stop`, `start`, `restart`, and `remove`.
+Use `bg ls -a` to find stopped containers that still hold their aliases. See the
+[background command reference](docs/reference.md#bg--background-terminals) for details.
 
 ### Connect with SSH or Rex
 
