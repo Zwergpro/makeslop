@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +31,8 @@ type bgCLIProbe struct {
 	ttyErr, errorRun, errorAttach error
 	beforeAttach                  func(string)
 	beforeRun                     func(context.Context)
+	sshTarget                     string
+	sshProxy                      func(context.Context, io.Reader, io.Writer, io.Writer) error
 }
 
 func (p *bgCLIProbe) CheckTTY() error {
@@ -77,6 +80,13 @@ func (p *bgCLIProbe) ExecBG(_ context.Context, id string, argv []string) error {
 	p.argv = slices.Clone(argv)
 
 	return &docker.ExitError{Code: 23}
+}
+
+func (p *bgCLIProbe) SSHProxyBG(ctx context.Context, target string, stdin io.Reader, stdout, stderr io.Writer) error {
+	p.calls = append(p.calls, "ssh-proxy")
+	p.sshTarget = target
+
+	return p.sshProxy(ctx, stdin, stdout, stderr)
 }
 
 func (p *bgCLIProbe) StopBG(_ context.Context, id string) error {
@@ -456,6 +466,169 @@ func TestBGCommands(t *testing.T) {
 
 		if _, _, err := runCmdWithDeps(t, base, bad, "bg", "ls"); err == nil {
 			t.Fatal("missing daemon error")
+		}
+	})
+}
+
+func TestBGSSHProxy(t *testing.T) {
+	base := t.TempDir()
+	project := t.TempDir()
+	t.Chdir(project)
+	writeFile(t, filepath.Join(base, config.SettingsFile), "not-json")
+	writeFile(t, ".makeslop.yaml", "networks: [")
+
+	newProbe := func() *bgPolicyProbe {
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true), ttyErr: docker.ErrNoTTY}
+
+		return &bgPolicyProbe{bgCLIProbe: p}
+	}
+
+	t.Run("target and streams", func(t *testing.T) {
+		for _, tt := range []struct {
+			name, host, target string
+			quiet              bool
+			status             int
+		}{
+			{name: "alias", host: "ms-backend", target: "backend"},
+			{name: "strip one prefix", host: "ms-ms-backend", target: "ms-backend", quiet: true, status: 23},
+			{name: "full UUID", host: "ms-" + bgTestUUID, target: bgTestUUID},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				request := []byte{0x00, 0x80, '\r', '\n', 0xff}
+				reply := []byte{0xff, 0x00, '\n', 0xfe}
+				in := bytes.NewReader(request)
+				var out, stderr bytes.Buffer
+
+				p := newProbe()
+				p.sshProxy = func(_ context.Context, stdin io.Reader, stdout, diagnostic io.Writer) error {
+					if stdin != in || stdout != &out || diagnostic != &stderr {
+						t.Fatal("Cobra streams were not passed directly to the proxy")
+					}
+
+					got, err := io.ReadAll(stdin)
+					if err != nil || !bytes.Equal(got, request) {
+						t.Fatalf("stdin: got %x, err %v", got, err)
+					}
+
+					_, _ = stdout.Write(reply)
+					_, _ = io.WriteString(diagnostic, "diagnostic\n")
+
+					if tt.status != 0 {
+						return &docker.ExitError{Code: tt.status}
+					}
+
+					return nil
+				}
+
+				args := []string{"bg", "ssh-proxy", tt.host}
+				if tt.quiet {
+					args = append(args, "--quiet")
+				}
+
+				cmd := newRootCmdWithDeps(base, dockerDeps{api: p})
+				cmd.SetArgs(args)
+				cmd.SetIn(in)
+				cmd.SetOut(&out)
+				cmd.SetErr(&stderr)
+				code := exitCodeFromError(cmd.ExecuteContext(t.Context()), &stderr)
+
+				if p.sshTarget != tt.target || !slices.Equal(p.calls, []string{"ssh-proxy"}) {
+					t.Fatalf("target %q, calls %v; want %q and one ssh-proxy call", p.sshTarget, p.calls, tt.target)
+				}
+
+				if len(p.trace) != 0 || p.Started || len(p.ContainersInspected) != 0 {
+					t.Fatalf("unexpected launch or preflight: %v, %v, %v", p.trace, p.Started, p.ContainersInspected)
+				}
+
+				if code != tt.status || !bytes.Equal(out.Bytes(), reply) || stderr.String() != "diagnostic\n" {
+					t.Fatalf("code %d, stdout %x, stderr %q", code, out.Bytes(), stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("reject invalid arguments without output or Docker calls", func(t *testing.T) {
+		for _, tt := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{name: "empty suffix", args: []string{"ms-"}, want: "ms-"},
+			{name: "missing prefix", args: []string{"backend"}, want: "ms-"},
+			{name: "no args", want: "accepts 1 arg"},
+			{name: "extra arg", args: []string{"ms-backend", "extra"}, want: "accepts 1 arg"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				p := newProbe()
+				p.sshProxy = func(context.Context, io.Reader, io.Writer, io.Writer) error {
+					t.Fatal("invalid arguments reached the proxy")
+
+					return nil
+				}
+				args := append([]string{"bg", "ssh-proxy"}, tt.args...)
+				out, stderr, err := runCmdWithDeps(t, base, dockerDeps{api: p}, args...)
+				if err == nil || !strings.Contains(err.Error(), tt.want) || out != "" || stderr != "" {
+					t.Fatalf("stdout %q, stderr %q, error %v; want %q", out, stderr, err, tt.want)
+				}
+
+				if len(p.calls) != 0 || len(p.trace) != 0 {
+					t.Fatalf("unexpected Docker calls: %v; preflight %v", p.calls, p.trace)
+				}
+
+				if p.Started || len(p.ContainersInspected) != 0 {
+					t.Fatalf("unexpected launch or container inspection: %v, %v", p.Started, p.ContainersInspected)
+				}
+			})
+		}
+	})
+
+	t.Run("daemon init failure", func(t *testing.T) {
+		initErr := errors.New("docker config failed")
+		deps := dockerDeps{api: dockerNewErrStub{initErr}}
+		var out, stderr bytes.Buffer
+		code := runWithExitCodeAndDeps(base, &out, &stderr, deps, []string{"bg", "ssh-proxy", "ms-backend", "--quiet"})
+		if code != 1 || out.Len() != 0 || stderr.String() != "makeslop: docker config failed\n" {
+			t.Fatalf("code %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+		}
+	})
+
+	t.Run("failed lookup does not fall back", func(t *testing.T) {
+		lookupErr := errors.New("background target not found")
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}
+		p.sshProxy = func(context.Context, io.Reader, io.Writer, io.Writer) error {
+			return lookupErr
+		}
+		out, stderr, err := runCmdWithDeps(t, base, dockerDeps{api: p}, "bg", "ssh-proxy", "ms-ms-backend")
+		if err != lookupErr || out != "" || stderr != "" {
+			t.Fatalf("stdout %q, stderr %q, error %v", out, stderr, err)
+		}
+
+		if p.sshTarget != "ms-backend" || !slices.Equal(p.calls, []string{"ssh-proxy"}) {
+			t.Fatalf("target %q, calls %v", p.sshTarget, p.calls)
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}
+		p.sshProxy = func(got context.Context, _ io.Reader, _, _ io.Writer) error {
+			cancel()
+			if got != ctx {
+				t.Error("command context was not passed directly to the proxy")
+			}
+
+			return got.Err()
+		}
+		cmd := newRootCmdWithDeps(base, dockerDeps{api: p})
+		cmd.SetArgs([]string{"bg", "ssh-proxy", "ms-backend"})
+		var out, stderr bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&stderr)
+
+		if err := cmd.ExecuteContext(ctx); err != context.Canceled || out.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("stdout %q, stderr %q, error %v", out.String(), stderr.String(), err)
 		}
 	})
 }

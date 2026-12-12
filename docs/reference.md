@@ -102,6 +102,7 @@ same input and output.
 | `bg ls` | List running and stopped background containers on the selected daemon, newest first, with `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE`. `NAME` is `-` for unnamed containers. |
 | `bg attach <uuid\|name>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
 | `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
+| `bg ssh-proxy <ms-target>` | OpenSSH `ProxyCommand` for a running background container. No Docker TTY; stdout carries only SSH bytes and diagnostics go to stderr. Preserves the server process's exit status. |
 | `bg stop <uuid\|name>` | Stop the container and end its processes; keep it listed. Already stopped is a no-op. |
 | `bg start <uuid\|name>` | Start a stopped container and open a fresh shell. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
 | `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
@@ -117,6 +118,11 @@ targets. An ambiguous alias is rejected; use the full UUID from `bg ls` to selec
 Only `attach`, `exec`, and real `run --attach` require a TTY. Successful `stop`, `start`, `restart`,
 and `remove` print nothing to stdout. For `bg exec`, place makeslop flags before the UUID or name;
 arguments after the target, with an optional `--` separator, are passed to the command.
+
+`bg ssh-proxy` accepts `ms-<alias>` or `ms-<full-uuid>`. It strips exactly one `ms-` prefix:
+`ms-ms-backend` targets alias `ms-backend`, not `backend`. Missing or ambiguous targets fail
+without a fallback, and the proxy does not start, resume, or reattach to a container. See
+[SSH setup](../README.md#connect-with-ssh-or-rex) for the `Host ms-*` rule and key provisioning.
 
 `bg run` accepts the same `--image`, `--join`, `--out-of-home`, and `--dry-run` options as `run`.
 Dry runs do not connect to Docker, create a cache, or attach. They show a Docker command with an
@@ -773,6 +779,11 @@ A custom image must satisfy the assumptions makeslop and the bind mounts rely on
   path; the same setting is the default command for `bg exec`. makeslop reserves `ZMX_DIR`
   (set to `/tmp/makeslop-zmx`), `ZMX_DIR_MODE`, `ZMX_SESSION`, and `ZMX_SESSION_PREFIX` for its
   container-private zmx setup. The full Docker/zmx smoke test is opt-in and does not run in CI.
+- **SSH for background sessions (optional):** install `sshd` on the image PATH seen by Docker
+  exec, not just interactive shells. The non-root sandbox user must be able to run `sshd -i -e`
+  under the existing sandbox restrictions. The server reads its default `sshd_config` location;
+  use public-key-only authentication and a distinct host key in each container. Do not start a
+  server in the entrypoint. See [SSH setup](../README.md#connect-with-ssh-or-rex).
 - **Agents (optional):** the `claude` / `codex` CLIs are not required by makeslop itself — include
   them only if you want them available in the container. Their per-workspace and global state
   directories are mounted regardless.

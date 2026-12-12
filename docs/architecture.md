@@ -62,6 +62,22 @@ before attaching by UUID, even under `--quiet`, so the user can reconnect if att
 
 `AttachBG` joins the named terminal via Docker exec; `ExecBG` starts an independent interactive process. Stopping preserves the container and its writable layer, restarting reuses that container, and explicit removal requires it to be stopped.
 
+### Background SSH transport
+
+`bg ssh-proxy` strips exactly one `ms-` prefix in `internal/cli/bg.go` and passes the target,
+command context, and streams directly to `SSHProxyBG`. It does not load project configuration or
+require a TTY. `SSHProxyBG` in `internal/docker/bg_ssh.go` reuses `lookupBG` without a fallback
+and requires a running, unpaused, non-restarting container with a configured non-root user.
+The Docker SDK execs `sshd -i -e` on the inspected Docker ID as that user, using the image's PATH
+and the server's default configuration. No shell, zmx attachment, listener, or network change is
+involved.
+
+The non-TTY relay demultiplexes Docker frames: SSH bytes go to stdout, and diagnostics go to
+stderr. Client EOF half-closes the input so the server can send its final reply. Remote EOF or
+cancellation releases the relay; the existing exit-status path preserves the server's exit code.
+OpenSSH owns authentication and host-key verification. See [ADR 0001](adr/0001-use-docker-exec-for-ssh-to-background-containers.md)
+and the [user-managed setup](../README.md#connect-with-ssh-or-rex).
+
 ## Preflight and errors
 
 `CheckDaemon`, `ImageExists`, `ContainerRunning`, and `NetworkExists` share one client. Inspect helpers return `false, nil` only for a classified not-found error; transport and daemon errors propagate. A container must be running, unpaused, and not restarting before another container can join its network namespace.

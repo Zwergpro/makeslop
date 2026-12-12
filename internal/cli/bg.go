@@ -30,6 +30,7 @@ func newBGCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.
 		},
 		bgTargetCmd("attach", "Reconnect to a background terminal", deps.api.AttachBG),
 		newBGExecCmd(deps),
+		newBGSSHProxyCmd(deps),
 		bgTargetCmd("stop", "Stop a background container without removing it", deps.api.StopBG),
 		bgTargetCmd("start", "Start a stopped background container", deps.api.StartBG),
 		bgTargetCmd("restart", "Replace a background terminal with a fresh session", deps.api.RestartBG),
@@ -207,6 +208,22 @@ func newBGExecCmd(deps dockerDeps) *cobra.Command {
 	cmd.Flags().SetInterspersed(false)
 
 	return cmd
+}
+
+func newBGSSHProxyCmd(deps dockerDeps) *cobra.Command {
+	return &cobra.Command{
+		Use:   "ssh-proxy <ms-target>",
+		Short: "Relay OpenSSH to a running background container",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target, ok := strings.CutPrefix(args[0], "ms-")
+			if !ok || target == "" {
+				return errors.New("SSH proxy host must be ms- followed by a background name or full UUID")
+			}
+
+			return deps.api.SSHProxyBG(cmd.Context(), target, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
 }
 
 func bgTTYError(err error) error {
