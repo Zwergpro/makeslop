@@ -99,22 +99,42 @@ same input and output.
 | Command | Behavior |
 |---|---|
 | `bg run [--name <alias>] [--attach]` | Create a new container, optionally with an alias, and wait for the zmx terminal to be ready. By default stdout is exactly the UUID and a newline. `--attach` connects immediately and prints the UUID to stderr before terminal output, even with `--quiet`. |
-| `bg ls` | List running and stopped background containers on the selected daemon, newest first, with `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE`. `NAME` is `-` for unnamed containers. |
+| `bg ls [options]` | List running background containers on the selected daemon, newest first. |
 | `bg attach <uuid\|name>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
 | `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
 | `bg ssh-proxy <ms-target>` | OpenSSH `ProxyCommand` for a running background container. No Docker TTY; stdout carries only SSH bytes and diagnostics go to stderr. Preserves the server process's exit status. |
-| `bg stop <uuid\|name>` | Stop the container and end its processes; keep it listed. Already stopped is a no-op. |
+| `bg stop <uuid\|name>` | Stop and end its processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
 | `bg start <uuid\|name>` | Start a stopped container and open a fresh shell. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
 | `bg restart <uuid\|name>` | Start a fresh session even if one is already running. Keep the same UUID and writable container layer. |
 | `bg remove <uuid\|name>` | Delete a stopped container and its writable layer. Stop a running container first. Does not unregister a workspace or delete host files or caches. |
 
+`bg ls` shows `UUID`, `NAME`, `PROJECT`, `STATE`, and `IMAGE` across all projects, using `-` for
+an unnamed container. It sorts by creation time (newest first), then by UUID (ascending) for ties.
+Use `bg ls -a` (`--all`) for the previous all-states listing, or `bg ls -aq` to print only full
+UUIDs, one per line. `-q` (`--ids`) changes the output; global `--quiet` does not change stdout.
+
+Repeat `--status STATE` or `-f status=STATE` to select states. These forms combine, override the
+running-only default, and narrow `--all`. Valid states are `created`, `running`, `paused`,
+`restarting`, `removing`, `exited`, and `dead`. `-l` (`--latest`) takes the newest match, and
+`-n N` (`--last N`) takes up to N matches, where N must be positive. Limits apply after filtering
+and cannot be combined. Without an explicit status selection, `--all` or either limit includes
+all states.
+
+Repeat `-f KEY=VALUE` (`--filter`) once per value. Filters are case-sensitive and literal; only
+the first `=` separates the key and value. Values for one key match with OR; different keys match
+with AND. `name` matches an alias substring (unnamed containers never match); `project` matches
+an exact project label; `status` selects a state; `image` matches an exact image reference; `id`
+matches the full makeslop UUID or a prefix of it, never a Docker ID. All matching rows are
+eligible, even if a UUID prefix matches more than one container.
+
 An alias must be 1–60 lowercase ASCII letters, digits, or hyphens and must start and end with a
 letter or digit. Explicitly empty and UUID-shaped names are invalid. An alias belongs to one
-container on the selected daemon, even while stopped. Removing the container frees the alias.
+container on the selected daemon, even while stopped. Use `bg ls -a` to find stopped containers
+that still hold aliases. Removing the container frees the alias.
 
 Management commands work outside the project. Targets must match an exact alias or a full UUID;
 there are no partial matches or implicit project aliases. Docker names and IDs aren't used as
-targets. An ambiguous alias is rejected; use the full UUID from `bg ls` to select the container.
+targets. An ambiguous alias is rejected; use the full UUID from `bg ls -a` to select the container.
 Only `attach`, `exec`, and real `run --attach` require a TTY. Successful `stop`, `start`, `restart`,
 and `remove` print nothing to stdout. For `bg exec`, place makeslop flags before the UUID or name;
 arguments after the target, with an optional `--` separator, are passed to the command.

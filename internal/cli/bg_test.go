@@ -26,6 +26,7 @@ type bgCLIProbe struct {
 	bgPreview                     string
 	calls                         []string
 	rows                          []docker.BGContainer
+	listErr                       error
 	argv                          []string
 	uuid                          string
 	ttyErr, errorRun, errorAttach error
@@ -60,7 +61,7 @@ func (p *bgCLIProbe) RunBG(ctx context.Context, s docker.BackgroundSpec) error {
 func (p *bgCLIProbe) ListBG(context.Context) ([]docker.BGContainer, error) {
 	p.calls = append(p.calls, "ls")
 
-	return p.rows, nil
+	return p.rows, p.listErr
 }
 
 func (p *bgCLIProbe) AttachBG(_ context.Context, id string) error {
@@ -396,7 +397,7 @@ func TestBGCommands(t *testing.T) {
 				{UUID: bgTestUUID, Name: "backend", Project: "project\nname", State: "exited", Image: "img"},
 				{UUID: unnamedUUID, Project: "project", State: "running", Image: "img"},
 			}
-			out, _, err = runCmdWithDeps(t, base, deps, "bg", "ls")
+			out, _, err = runCmdWithDeps(t, base, deps, "bg", "ls", "-a")
 			lines := strings.Split(strings.TrimSpace(out), "\n")
 			if err != nil || len(lines) != 3 {
 				t.Fatalf("ls: %q, %v", out, err)
