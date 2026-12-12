@@ -347,6 +347,27 @@ func TestBGLifecycle(t *testing.T) {
 	}
 }
 
+func TestBGPruneRace(t *testing.T) {
+	f := &bgLifecycleClient{bgIdentityClient: bgIdentityClient{
+		items:  []container.Summary{bgNamedSummary(testBGUUID, "daemon-id", "backend")},
+		result: bgInspection(testBGUUID, "running"),
+	}}
+	d := &Docker{client: f}
+	rows, err := d.ListBG(t.Context())
+	if err != nil || len(rows) != 1 || rows[0].State != "exited" {
+		t.Fatal(err, rows)
+	}
+
+	err = d.RemoveBG(t.Context(), rows[0], false)
+	if err == nil || f.removed != "" {
+		t.Fatal(err, f.removed)
+	}
+
+	if !strings.Contains(err.Error(), "running") || f.listCalls != 1 || f.inspected != bgPrefix+testBGUUID {
+		t.Fatal(err, f.listCalls, f.inspected)
+	}
+}
+
 func TestBGLifecycleOptions(t *testing.T) {
 	saved := BGContainer{UUID: testBGUUID, ID: "daemon-id", Project: "demo"}
 	indefinite, immediate, grace := -1, 0, 5

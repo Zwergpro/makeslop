@@ -107,6 +107,7 @@ same input and output.
 | `bg start [options] <uuid\|name>...` | Start stopped containers and open fresh shells. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
 | `bg restart [options] <uuid\|name>...` | Start fresh sessions, keeping the same UUIDs and writable container layers. |
 | `bg remove [-f] <uuid\|name>...` (alias `bg rm`) | Delete containers and their writable layers, freeing their aliases. Does not remove volumes, unregister workspaces, or delete host files or caches. |
+| `bg prune [--current] [-f]` | Confirm and remove a fixed list of stopped makeslop containers and their writable layers. Takes no targets. |
 
 `start`, `stop`, `restart`, and `remove` require at least one exact alias or full makeslop UUID.
 They resolve all targets before acting, then process each distinct container once in the order
@@ -128,6 +129,28 @@ just starts it; stop options do not affect startup.
 `remove` and `rm` reject running containers by default. Stop them first or use
 `-f, --force` to allow removal while running. Paused, restarting, removing, and unknown
 states are rejected even with `--force`.
+
+`bg prune` selects containers in `created`, `exited`, or `dead` state on the selected daemon,
+including containers that have never started. By default it checks all projects without reading
+workspace settings. `--current` uses the same exact registered project-name match as
+`bg ls --current`. This matches labels, not ownership. If workspace lookup fails, prune stops
+before listing; it does not fall back to all projects.
+
+If nothing matches, `bg prune` succeeds silently without reading stdin. Otherwise it lists the
+candidates on stderr (UUID, name, project, and state), replaces control characters with `?`,
+and prompts once, even with `--quiet`. Only `y` or `yes`, ignoring case and surrounding
+whitespace, confirms. A final reply does not need a newline. An unconfirmed reply, including a
+blank line, cancels successfully. EOF without a reply or an I/O failure during confirmation
+fails without removing anything. With `bg prune`, `-f, --force` only skips confirmation and never
+reads stdin. Unlike `bg remove --force`, it never forces Docker removal.
+
+Prune only attempts the containers from the original list. Before removing each one, it
+rechecks its identity and state. If a candidate disappeared, was replaced, or is now running,
+prune reports a failure without removing or substituting it. Prune prints one full makeslop
+UUID per successful removal to stdout, even with `--quiet` or `-f`. It reports failures
+by UUID on stderr, continues to the other candidates, and exits nonzero if any failed.
+Cancellation stops further removals. Prune frees aliases and deletes the writable layers, not
+volumes, host files, caches, or workspace registrations.
 
 By default, `bg ls` lists running containers across all projects, newest by creation time first,
 then by UUID (ascending) for ties. Use `bg ls -a` (`--all`) for the previous all-states listing,

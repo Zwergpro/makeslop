@@ -28,6 +28,7 @@ func newBGCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra.
 		newBGLifecycleCmd("start", "Start stopped background containers", deps),
 		newBGLifecycleCmd("restart", "Replace background terminals with fresh sessions", deps),
 		newBGLifecycleCmd("remove", "Remove background containers", deps),
+		newBGPruneCmd(ws, baseDir, deps),
 	)
 
 	return cmd
