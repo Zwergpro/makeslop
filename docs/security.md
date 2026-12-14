@@ -210,7 +210,7 @@ cp "$(readlink .makeslop.yaml)" .makeslop.yaml.tmp && mv .makeslop.yaml.tmp .mak
 ---
 
 **YAML parse errors are hard failures.** Any unknown field in `.makeslop.yaml` causes a
-strict-decode error that aborts `makeslop run` before Docker is contacted. Container networking is
+strict-decode error that aborts `makeslop run` before a container starts. Container networking is
 set with `network_mode` / `networks` (see [Network egress](#network-egress)).
 
 **Reserved paths.** `.makeslop.yaml` remains protected and cannot be explicitly excluded.
@@ -276,6 +276,11 @@ time you run git there. Review `.git/config` after a session if this matters to 
 ---
 
 ## Joined projects
+
+The main project's `.makeslop.yaml` can mount other projects through its `join:` list, even
+without a `-j` flag. Joins are writable by default, so review configured paths before launching
+an unfamiliar project and use `:ro` when the container does not need to modify the joined files.
+Only the main project's list is followed; joins are not recursive.
 
 A join uses only its own `.makeslop.yaml` `exclude:` rules. Scan failures abort the run;
 symlink matches warn without being masked, and skipped directories remain unscanned. A join

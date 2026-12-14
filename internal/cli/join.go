@@ -23,6 +23,7 @@ type joinTarget struct {
 // Resolve and validate paths without loading the joined project configs.
 func resolveJoins(pwd, mainRoot, mainName, baseDir string, raw []string, outOfHome bool) ([]joinTarget, error) {
 	joins := make([]joinTarget, 0, len(raw))
+
 	for _, r := range raw {
 		j, err := resolveJoin(pwd, r, outOfHome)
 		if err != nil {
@@ -32,18 +33,11 @@ func resolveJoins(pwd, mainRoot, mainName, baseDir string, raw []string, outOfHo
 		if err := validateJoin(mainRoot, mainName, baseDir, j, joins); err != nil {
 			return nil, err
 		}
+
 		joins = append(joins, j)
 	}
-	return joins, nil
-}
 
-func validateJoins(mainRoot, mainName, baseDir string, joins []joinTarget) error {
-	for i, j := range joins {
-		if err := validateJoin(mainRoot, mainName, baseDir, j, joins[:i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return joins, nil
 }
 
 func validateJoin(mainRoot, mainName, baseDir string, j joinTarget, earlier []joinTarget) error {
@@ -58,23 +52,34 @@ func validateJoin(mainRoot, mainName, baseDir string, j joinTarget, earlier []jo
 	case overlaps(j.Host, baseDir):
 		return fmt.Errorf("--join %q: overlaps the makeslop data dir %s", j.Raw, baseDir)
 	}
-	// Report overlap first: two mounts could expose one file under different masks.
-	var clash *joinTarget
-	for i, prev := range earlier {
-		if overlaps(j.Host, prev.Host) {
-			return fmt.Errorf("--join %q: overlaps --join %q", j.Raw, prev.Raw)
-		}
-		if clash == nil && j.Name == prev.Name {
-			clash = &earlier[i]
-		}
-	}
-	switch {
-	case j.Name == mainName:
+
+	peerErr, hasOverlap := checkJoinPeers(j, earlier)
+	if !hasOverlap && j.Name == mainName {
 		return fmt.Errorf("--join %q: mount name %q collides with the current project", j.Raw, j.Name)
-	case clash != nil:
-		return fmt.Errorf("--join %q: mount name %q collides with --join %q", j.Raw, j.Name, clash.Raw)
 	}
-	return nil
+
+	return peerErr
+}
+
+// Overlap takes priority over name collisions: two mounts could expose one file under different masks.
+func checkJoinPeers(j joinTarget, peers []joinTarget) (err error, hasOverlap bool) {
+	var clash *joinTarget
+
+	for i, peer := range peers {
+		if overlaps(j.Host, peer.Host) {
+			return fmt.Errorf("--join %q: overlaps --join %q", j.Raw, peer.Raw), true
+		}
+
+		if clash == nil && j.Name == peer.Name {
+			clash = &peers[i]
+		}
+	}
+
+	if clash != nil {
+		return fmt.Errorf("--join %q: mount name %q collides with --join %q", j.Raw, j.Name, clash.Raw), false
+	}
+
+	return nil, false
 }
 
 // pwd is physical so relative joins cannot depend on the shell's stale $PWD.

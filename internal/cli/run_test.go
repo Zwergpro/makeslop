@@ -2717,9 +2717,12 @@ func writeFile(t *testing.T, path, content string) {
 
 func TestRun_ConfigJoin(t *testing.T) {
 	f := setupJoinRun(t, emptyExcludeYAML+"join: [\"../lib:ro\"]\n", emptyExcludeYAML+"join: [\"../missing\"]\n")
+
 	parent := filepath.Dir(f.app)
 	util := filepath.Join(parent, "util")
+
 	writeFile(t, filepath.Join(util, projectconfig.Filename), emptyExcludeYAML)
+
 	sub := filepath.Join(f.app, "sub")
 	mkdirAll(t, sub)
 	t.Chdir(sub)
@@ -2736,6 +2739,7 @@ func TestRun_ConfigJoin(t *testing.T) {
 			if err != nil {
 				t.Fatalf("dry run failed: %v; stderr=%q", err, stderr)
 			}
+
 			libIndex := strings.Index(stdout, f.lib+" (ro)")
 			utilIndex := strings.Index(stdout, util+" (rw)")
 			if libIndex < 0 || utilIndex <= libIndex {
@@ -2745,6 +2749,7 @@ func TestRun_ConfigJoin(t *testing.T) {
 	}
 
 	writeFile(t, filepath.Join(parent, "other", "lib", projectconfig.Filename), emptyExcludeYAML)
+
 	for _, tc := range []struct {
 		path string
 		want string
@@ -2764,10 +2769,12 @@ func TestRun_ConfigJoin(t *testing.T) {
 func TestRun_ConfigJoin_Mount(t *testing.T) {
 	f := setupJoinRun(t, emptyExcludeYAML+"join: [\"../lib:ro\"]\n", emptyExcludeYAML)
 	fc := newFakeDocker(0, true)
+
 	_, stderr, err := runCmdWithDeps(t, f.baseDir, depsFrom(fc), "run")
 	if err != nil {
 		t.Fatalf("run failed: %v; stderr=%q", err, stderr)
 	}
+
 	if !fc.Started || !hasBind(fc.LastPreview, f.lib, "/workspace/lib", true) {
 		t.Errorf("want configured read-only lib bind in the launched spec; preview:\n%s", fc.LastPreview)
 	}
@@ -2777,10 +2784,12 @@ func TestRun_ConfigJoin_DaemonPrecedence(t *testing.T) {
 	f := setupJoinRun(t, emptyExcludeYAML+"join: [\"../missing\"]\n", emptyExcludeYAML)
 	fc := newFakeDocker(0, true)
 	fc.PingErr = errors.New("connection refused")
+
 	_, stderr, err := runCmdWithDeps(t, f.baseDir, depsFrom(fc), "run")
 	if !fc.DaemonChecked || !errors.Is(err, errSilent) {
 		t.Fatalf("want daemon check and errSilent; checked=%v, err=%v", fc.DaemonChecked, err)
 	}
+
 	if !strings.Contains(stderr, "connection refused") || strings.Contains(stderr, "../missing") {
 		t.Errorf("want daemon failure before configured join error; stderr=%q", stderr)
 	}
@@ -2790,6 +2799,7 @@ func TestRun_ConfigJoin_DaemonPrecedence(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `--join "../missing"`) {
 		t.Errorf("want configured path error on dry run, got %v", err)
 	}
+
 	if fc.DaemonChecked {
 		t.Error("dry run must not check the daemon")
 	}
