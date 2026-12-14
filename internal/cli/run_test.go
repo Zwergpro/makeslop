@@ -2036,9 +2036,8 @@ func TestRun_ProjectconfigSymlinkWarning(t *testing.T) {
 	}
 }
 
-// Ordering test: daemon down + invalid .makeslop.yaml → daemon error is reported,
-// not a YAML parse error. Proves that CheckDaemon fires before projectconfig.Load.
-func TestRun_DaemonCheckedBeforeYamlParse(t *testing.T) {
+// Daemon down + invalid .makeslop.yaml → report the daemon error first.
+func TestRun_DaemonErrorTakesPrecedenceOverYamlError(t *testing.T) {
 	setHomeToTestParent(t)
 	baseDir := t.TempDir()
 	pwd := t.TempDir()
@@ -2047,8 +2046,6 @@ func TestRun_DaemonCheckedBeforeYamlParse(t *testing.T) {
 	initWithImage(t, baseDir)
 	resolvedPwd := evalSymlinks(t, pwd)
 
-	// Plant an invalid .makeslop.yaml so that a YAML parse error would occur
-	// if projectconfig.Load were reached before CheckDaemon.
 	badYAML := []byte("exclude:\n  dirs: [unclosed\n")
 	if err := os.WriteFile(filepath.Join(resolvedPwd, projectconfig.Filename), badYAML, 0o644); err != nil {
 		t.Fatalf("write bad yaml: %v", err)
@@ -2065,14 +2062,15 @@ func TestRun_DaemonCheckedBeforeYamlParse(t *testing.T) {
 	if !errors.Is(err, errSilent) {
 		t.Errorf("expected errSilent (tailored message written to stderr), got %v", err)
 	}
-	// The daemon error must be reported — not a YAML parse error.
+
 	if !strings.Contains(stderr, "is docker running") {
-		t.Errorf("daemon-down error must be reported before YAML parse; stderr=%q", stderr)
+		t.Errorf("daemon-down error must take precedence over YAML error; stderr=%q", stderr)
 	}
-	// Must not see a YAML-related error (which would prove the wrong order).
+
 	if strings.Contains(stderr, "yaml") || strings.Contains(stderr, "parse") || strings.Contains(stderr, "unmarshal") {
-		t.Errorf("YAML parse error must not appear; daemon error should have fired first; stderr=%q", stderr)
+		t.Errorf("YAML parse error must not appear when the daemon is down; stderr=%q", stderr)
 	}
+
 	if fc.Started {
 		t.Errorf("docker container must not be started when daemon is unreachable")
 	}
@@ -2387,6 +2385,230 @@ func TestRun_NoImage_Unregistered_ImageErrorWins(t *testing.T) {
 	}
 	if fc.DaemonChecked || fc.Started {
 		t.Error("docker must not be touched")
+	}
+}
+
+func TestLaunchProfile(t *testing.T) {
+	for _, verb := range []string{"run", "bg run"} {
+		t.Run(verb, func(t *testing.T) {
+			launchArgs := strings.Fields(verb)
+			t.Run("image precedence", func(t *testing.T) {
+				testLaunchProfileImages(t, launchArgs)
+			})
+			t.Run("configuration paths", func(t *testing.T) {
+				testLaunchProfilePaths(t, launchArgs)
+			})
+		})
+	}
+
+	t.Run("profile under joined root", func(t *testing.T) {
+		f := setupJoinRun(t, "image: global:dev\n", "image: cli:dev\n")
+		writeFile(t, filepath.Join(f.lib, "profiles", "dev.yaml"), "image: project:dev\n")
+		deps := depsFrom(newFakeDocker(0, true))
+		ws := workspace.New(f.baseDir)
+
+		cmd := newRunCmd(ws, f.baseDir, deps)
+		cmd.SetContext(t.Context())
+		if err := cmd.ParseFlags([]string{"-c", "../lib/profiles/dev.yaml", "--join", "../lib:rw"}); err != nil {
+			t.Fatal(err)
+		}
+
+		launch, err := prepareLaunch(cmd, ws, f.baseDir, launchOptions{
+			DryRun:    true,
+			JoinFlags: []string{"../lib:rw"},
+		}, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		layout := launch.Inputs.Layout
+		if launch.Inputs.Image != "project:dev" || layout.Main.AlternateConfig != "" {
+			t.Errorf("image=%q, main alternate=%q", launch.Inputs.Image, layout.Main.AlternateConfig)
+		}
+
+		if len(layout.Joins) != 1 || layout.Joins[0].AlternateConfig != "profiles/dev.yaml" {
+			t.Errorf("want joined alternate profile, got %+v", layout.Joins)
+		}
+	})
+}
+
+func testLaunchProfileImages(t *testing.T, launchArgs []string) {
+	t.Helper()
+
+	for _, tt := range []struct {
+		name, cli, project, global, want string
+		join, alternate                  bool
+	}{
+		{name: "CLI wins", cli: "cli:dev", project: "project:dev", global: "global:dev", want: "cli:dev"},
+		{name: "project wins", cli: "  ", project: "project:dev", global: "global:dev", want: "project:dev"},
+		{name: "global fallback", project: "  ", global: "global:dev", want: "global:dev"},
+		{name: "project without global", project: "project:dev", want: "project:dev"},
+		{name: "alternate image", alternate: true, project: "project:dev", global: "global:dev", want: "project:dev"},
+		{name: "CLI without global or project", cli: "cli:dev", want: "cli:dev"},
+		{name: "no image"},
+		{name: "join does not supply image", join: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := setupJoinRun(t, "image: '"+tt.project+"'\n", "image: project:dev\n")
+			settings, err := config.Load(f.baseDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			settings.Image = tt.global
+			if err := config.Save(f.baseDir, settings); err != nil {
+				t.Fatal(err)
+			}
+
+			args := append(slices.Clone(launchArgs), "-i", tt.cli)
+			if tt.alternate {
+				writeFile(t, filepath.Join(f.app, projectconfig.Filename), "exclude: [\n")
+				writeFile(t, filepath.Join(f.app, "dev.yaml"), "image: "+tt.project+"\n")
+				args = append(args, "-c", "dev.yaml")
+			}
+
+			if tt.join {
+				args = append(args, "--join", "../lib:rw")
+			}
+
+			p := &bgPolicyProbe{bgCLIProbe: &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}}
+			deps := dockerDeps{api: p}
+			imageLine := "\n  " + tt.want + " \\\n"
+
+			for _, dry := range []bool{true, false} {
+				invocation := args
+				if dry {
+					invocation = append(slices.Clone(args), "-n")
+				}
+
+				out, stderr, err := runCmdWithDeps(t, f.baseDir, deps, invocation...)
+				if tt.want == "" {
+					if !errors.Is(err, errNoImage) || out != "" || len(p.trace) != 0 {
+						t.Fatalf("%v: want errNoImage and no Docker calls; out=%q trace=%v err=%v",
+							invocation, out, p.trace, err)
+					}
+
+					continue
+				}
+
+				if err != nil {
+					t.Fatalf("%v: stderr=%q err=%v", invocation, stderr, err)
+				}
+
+				if dry {
+					if !strings.Contains(out, imageLine) || len(p.trace) != 0 {
+						t.Errorf("dry run: want image %q and no Docker calls; out=%q trace=%v", tt.want, out, p.trace)
+					}
+
+					continue
+				}
+
+				preview := p.LastPreview + p.bgPreview
+				matchesImage := p.ImageChecked == tt.want && strings.Contains(preview, imageLine)
+				if !matchesImage || !slices.Equal(p.trace, []string{"daemon", "image", "run"}) {
+					t.Errorf("launch: want %q; image checked=%q trace=%v preview=%q",
+						tt.want, p.ImageChecked, p.trace, preview)
+				}
+			}
+		})
+	}
+}
+
+func testLaunchProfilePaths(t *testing.T, launchArgs []string) {
+	t.Helper()
+
+	base, root, ws := runCacheFixture(t)
+	writeCacheConfig(t, root, "exclude: [\n")
+	writeFile(t, filepath.Join(root, "secret.txt"), "fixture")
+	writeFile(t, filepath.Join(root, "sub", "dev.yaml"), "image: project:dev\nexclude:\n  files: [secret.txt]\n")
+	t.Chdir(filepath.Join(root, "sub"))
+
+	target := "/workspace/" + filepath.Base(ws)
+	profile := filepath.Join(root, "sub", "dev.yaml")
+	external := filepath.Join(evalSymlinks(t, t.TempDir()), "external.yaml")
+	writeFile(t, external, "image: project:dev\n")
+
+	preview := func(t *testing.T, flags ...string) string {
+		t.Helper()
+		p := &bgPolicyProbe{bgCLIProbe: &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}}
+		args := slices.Concat(launchArgs, []string{"-n"}, flags)
+		out, stderr, err := runCmdWithDeps(t, base, dockerDeps{api: p}, args...)
+		if err != nil || len(p.trace) != 0 || !strings.Contains(out, "\n  project:dev \\\n") {
+			t.Fatalf("%v: want project:dev and no Docker calls; out=%q stderr=%q trace=%v err=%v",
+				args, out, stderr, p.trace, err)
+		}
+
+		return out
+	}
+
+	t.Run("relative replacement uses the registered root", func(t *testing.T) {
+		out := preview(t, "-c", "dev.yaml")
+		protected := hasBind(out, profile, target+"/sub/dev.yaml", true)
+		masked := hasBind(out, "/dev/null", target+"/secret.txt", false)
+		if !protected || !masked {
+			t.Errorf("want alternate config protection and root-resolved exclusion, got:\n%s", out)
+		}
+
+		defaultPath := filepath.Join(root, projectconfig.Filename)
+		if !hasBind(out, defaultPath, target+"/"+projectconfig.Filename, true) {
+			t.Errorf("default file lost read-only protection:\n%s", out)
+		}
+	})
+
+	t.Run("external absolute file is not mounted", func(t *testing.T) {
+		out := preview(t, "--config", external)
+		if strings.Contains(out, external) {
+			t.Errorf("external profile must not be mounted:\n%s", out)
+		}
+	})
+
+	t.Run("aliased parent protects the real path", func(t *testing.T) {
+		skipNonPOSIX(t, "symlinks require POSIX")
+		if err := os.Symlink("sub", filepath.Join(root, "alias")); err != nil {
+			t.Fatal(err)
+		}
+
+		out := preview(t, "-c", "../alias/dev.yaml")
+		if !hasBind(out, profile, target+"/sub/dev.yaml", true) || strings.Contains(out, "/alias/dev.yaml") {
+			t.Errorf("want protection at the real path without alias bind:\n%s", out)
+		}
+	})
+
+	t.Run("symlinked file is rejected", func(t *testing.T) {
+		skipNonPOSIX(t, "symlinks require POSIX")
+		link := filepath.Join(root, "sub", "link.yaml")
+		if err := os.Symlink(profile, link); err != nil {
+			t.Fatal(err)
+		}
+
+		p := &bgPolicyProbe{bgCLIProbe: &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}}
+		args := slices.Concat(launchArgs, []string{"-n", "-c", link})
+		out, _, err := runCmdWithDeps(t, base, dockerDeps{api: p}, args...)
+		if err == nil || !strings.Contains(err.Error(), link+" is a symlink") || out != "" || len(p.trace) != 0 {
+			t.Fatalf("want symlink error for %q and no Docker calls; out=%q trace=%v err=%v", link, out, p.trace, err)
+		}
+	})
+
+	invalidExcludes := filepath.Join(root, "sub", "invalid-excludes.yaml")
+	writeFile(t, invalidExcludes, "exclude:\n  files: [../escape]\n")
+	invalidYAML := filepath.Join(root, "sub", "invalid.yaml")
+	writeFile(t, invalidYAML, "exclude: [\n")
+	missing := filepath.Join(root, "missing-parent", "missing-profile.yaml")
+
+	for _, tt := range []struct{ name, flag, want string }{
+		{name: "empty flag", flag: "--config=", want: "--config must not be empty"},
+		{name: "invalid YAML", flag: "--config=" + invalidYAML, want: invalidYAML},
+		{name: "invalid exclusions", flag: "--config=" + invalidExcludes, want: invalidExcludes},
+		{name: "missing parent", flag: "--config=" + missing, want: missing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &bgPolicyProbe{bgCLIProbe: &bgCLIProbe{fakeDocker: newFakeDocker(0, true)}}
+			args := slices.Concat(launchArgs, []string{"-n", "-i", "cli:dev", tt.flag})
+			out, _, err := runCmdWithDeps(t, base, dockerDeps{api: p}, args...)
+			if err == nil || !strings.Contains(err.Error(), tt.want) || out != "" || len(p.trace) != 0 {
+				t.Fatalf("want error naming %q and no Docker calls; out=%q trace=%v err=%v", tt.want, out, p.trace, err)
+			}
+		})
 	}
 }
 

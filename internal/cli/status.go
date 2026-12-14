@@ -173,7 +173,7 @@ func runStatus(cmd *cobra.Command, ws *workspace.Workspaces, baseDir, imageFlag 
 	if loadedSettings != nil {
 		settingsImage = loadedSettings.Image
 	}
-	imageName, resolveErr := resolveImage(imageFlag, settingsImage)
+	imageName, resolveErr := resolveImage(imageFlag, "", settingsImage)
 	switch {
 	case !imageSet(imageFlag) && settingsUnreadable:
 		cl.fail("image", "cannot check — settings unreadable")

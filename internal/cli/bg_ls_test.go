@@ -114,6 +114,19 @@ func TestBGListSelection(t *testing.T) {
 			assertBGList(t, t.TempDir(), rows, strings.Fields(tt.args), wantTable)
 		})
 	}
+
+	t.Run("image comes from Docker", func(t *testing.T) {
+		baseDir := t.TempDir()
+		if err := config.Save(baseDir, &config.Settings{Image: "global:dev"}); err != nil {
+			t.Fatal(err)
+		}
+
+		row := rows[1]
+		row.Image = "project:dev"
+		want := "UUID                                  NAME  PROJECT  STATE    IMAGE\n" +
+			b + "  api   other    running  project:dev\n"
+		assertBGList(t, baseDir, []docker.BGContainer{row}, []string{"bg", "ls"}, want)
+	})
 }
 
 func TestBGListCurrent(t *testing.T) {
