@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1851,6 +1852,36 @@ func loadDoc(t *testing.T, content string) (Config, error) {
 		t.Fatalf("write: %v", err)
 	}
 	return Load(root)
+}
+
+func TestLoad_Join(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{"list", `join: ["../lib:ro", "../util"]`, []string{"../lib:ro", "../util"}},
+		{"list in nonalphabetical order", `join: ["../util", "../lib:ro"]`, []string{"../util", "../lib:ro"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadDoc(t, tc.content)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			if !slices.Equal(cfg.Join, tc.want) {
+				t.Errorf("Join: got %q, want %q", cfg.Join, tc.want)
+			}
+		})
+	}
+
+	t.Run("scalar rejected", func(t *testing.T) {
+		if _, err := loadDoc(t, "join: ../lib"); err == nil {
+			t.Fatal("Load accepted a scalar join")
+		}
+	})
 }
 
 func TestLoad_Network_Valid(t *testing.T) {
