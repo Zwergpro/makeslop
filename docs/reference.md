@@ -25,7 +25,7 @@ Existing regular configs and stored data are preserved; symlinked configs are re
   is returned (idempotent, no mutation).
 - Otherwise a new entry is added to `settings.json`, the cache directory is created, and its
   absolute path is printed to stdout.
-- If no image is configured, a non-blocking note is printed to stderr (suppressed by `--quiet`);
+- If no global image is configured, a non-blocking note is printed to stderr (suppressed by `--quiet`);
   `init` still succeeds:
   ```
   note: no image configured — run 'makeslop config set image <ref>'
@@ -42,7 +42,7 @@ Existing regular configs and stored data are preserved; symlinked configs are re
 
 From within a registered workspace, launches an interactive, project-scoped Docker container with
 the workspace source tree mounted in. Persistent mounts are opt-in through `cache.shared`,
-`cache.local`, and `cache.static` in `.makeslop.yaml`; there are no implicit agent or content
+`cache.local`, and `cache.static` in the selected project config; there are no implicit agent or content
 mounts. See [Cache layout](#cache-layout). Static environment values and host-passthrough
 variables can be injected via the `environments:` block — see
 [Environment variables](#environment-variables-environments-block-in-makeslopyaml). The
@@ -51,14 +51,15 @@ container's network is set by `network_mode` / `networks` — see
 
 - Exits with the container's exit code.
 - Refuses to launch when stdin or stdout is not a TTY (see [TTY policy](#tty-policy)).
-- **Image resolution:** `-i/--image` wins, then the `image` setting. There is no default image; if
-  neither is set, `run` exits non-zero before the workspace lookup (this applies to `--dry-run`
-  too):
+- **Image resolution:** use the first nonblank image from `-i/--image`, `image:` in the selected
+  project config, and the global `image` setting. There is no default image; if none is set,
+  `run` exits non-zero (this applies to `--dry-run` too):
   ```
   makeslop: no image configured — run 'makeslop config set image <ref>' or pass -i/--image
   ```
   The resolved value must be a valid image reference (lowercase name, optional tag/digest, no
-  leading `-`); an invalid one fails the same way, before any docker call.
+  leading `-`). A CLI image does not bypass an invalid project config. See
+  [Project images and config files](#project-images-and-config-files).
 - If no ancestor directory is registered, exits non-zero with a hint to run `makeslop init`.
 - Before launching, performs these pre-flight checks:
   1. Daemon reachability (`— is docker running?`)
@@ -67,15 +68,15 @@ container's network is set by `network_mode` / `networks` — see
      ```
      makeslop: image "<ref>" not found locally — build or pull it (e.g. 'docker pull <ref>')
      ```
-  3. Network targets from `.makeslop.yaml`, when set: the `container:` target must be running and
-     each named network must exist (see
+  3. Network targets from the selected project config, when set: the `container:` target must
+     be running and each named network must exist (see
      [Container networking](#container-networking-network_mode--networks-in-makeslopyaml)).
 - `--dry-run` skips the pre-flight checks and the TTY check (printed == executed invariant).
 
 **Flags:**
 - `--dry-run` / `-n` — print the equivalent shell command and exit without launching the container
-- `--image` / `-i <ref>` — container image to run for this invocation (overrides the `image`
-  setting; not persisted)
+- `--image` / `-i <ref>` — container image to run (overrides the project and global images; not persisted)
+- `--config` / `-c PATH` — [replace](#project-images-and-config-files) the main project's `.makeslop.yaml`
 - `--out-of-home` — bypass the home-directory guard (for the current project and all joined projects)
 - `--join` / `-j <path>[:ro|:rw]` — also mount another makeslop project at
   `/workspace/<basename>`; repeatable. See [Joined projects](#joined-projects---join)
@@ -223,7 +224,7 @@ or replica index overrides.
 without a fallback, and the proxy does not start, resume, or reattach to a container. See
 [SSH setup](../README.md#connect-with-ssh-or-rex) for the `Host ms-*` rule and key provisioning.
 
-`bg run` accepts the same `--image`, `--join`, `--out-of-home`, and `--dry-run` options as `run`.
+`bg run` accepts the same `--image`, `--config`, `--join`, `--out-of-home`, and `--dry-run` options as `run`.
 Dry runs do not connect to Docker, create a cache, or attach. They show a Docker command with an
 example UUID and validate and display the alias label if `--name` is supplied. They do not check
 alias availability. New background containers use the same sandbox and mount policy as foreground
@@ -245,21 +246,22 @@ Runs an ordered health check and reports the result. CI-safe; does not require a
 Checks (in order):
 1. Daemon reachability — **blocking**
 2. Base config (`settings.json`) presence — absent or corrupt is blocking (`✗`)
-3. Image — **blocking**. Resolved like `run` (`-i/--image`, then the `image` setting). Fails
-   when no image is configured or the reference is invalid, when settings are unreadable and no `-i` was given, when the
-   daemon is down, or when the image is not present locally (same "build or pull it" hint as
-   `run`). Passing `-i` lets the check run even when `settings.json` is absent or corrupt.
+3. Image — **blocking**. Uses the same precedence as `run`: `-i/--image`, the selected project
+   config's `image:`, then the global `image` setting. Fails if no image is configured, the
+   reference is invalid, settings are unreadable without an explicit image, the daemon is down,
+   or the image is missing locally (same "build or pull it" hint as `run`). Passing `-i` lets
+   the image check run even when `settings.json` is absent or corrupt. If the project config fails
+   to load, the image check is skipped and the network check fails.
 4. Workspace registration — **blocking**
-5. Secret scan summary — non-blocking. An unreadable `.makeslop.yaml` (including a symlinked
-   one) is reported here as a warning (`!`).
-6. Network — **blocking**. `–` when the workspace is unresolved or neither `network_mode` nor
-   `networks` is set; `✓` without a daemon call for the built-in modes (`bridge`, `host`, `none`,
-   `default`). Otherwise the `container:` target or named networks are checked like `run` does,
-   and a failure shows the same hint; when such a target needs checking and the daemon is down,
-   the row is `✗ cannot check — daemon unreachable`. A `.makeslop.yaml` that fails to load (any
-   load error, including a symlink; the cause is in the secret-scan row) gives
-   `✗ cannot check — .makeslop.yaml not loaded (see secret scan)`, so `status` is not ready on a
-   config that `run` would reject.
+5. Secret scan summary — non-blocking. Uses the selected project config. If it fails to load,
+   the warning (`!`) names the config and gives the cause.
+6. Network — **blocking**. Uses the selected project config. `–` when the workspace is unresolved
+   or neither `network_mode` nor `networks` is set; `✓` without a daemon call for the built-in
+   modes (`bridge`, `host`, `none`, `default`). Otherwise `status` checks the `container:` target
+   or named networks like `run` does, and a failure shows the same hint. If such a target needs
+   checking and the daemon is down, the row is `✗ cannot check — daemon unreachable`. A config
+   load error gives `✗ cannot check — <file> not loaded (see secret scan)`, so `status` is not
+   ready on a config that `run` would reject.
 
 Each check emits one aligned line with a glyph (`✓ ✗ ! –`). A final verdict line names the next
 action. Exit code is 0 when all blocking checks pass.
@@ -267,7 +269,8 @@ action. Exit code is 0 when all blocking checks pass.
 **Flags:**
 - `--json` — emit `{"checks":[{"name","state","detail"}...],"ready":bool}`; exit code still
   reflects readiness
-- `--image` / `-i <ref>` — image to check (overrides the `image` setting)
+- `--image` / `-i <ref>` — image to check (overrides the project and global images)
+- `--config` / `-c PATH` — [replace](#project-images-and-config-files) the main project's `.makeslop.yaml`
 
 ---
 
@@ -330,9 +333,9 @@ Manages persistent settings in `~/.makeslop/settings.json`. Works without a prio
 - `makeslop config set <key> <value>` — validate and persist a setting.
 
 **Configurable keys:**
-- `image` — container image reference, e.g. `claudebox` or `my-org/agent:latest` (**no default**;
-  must be set here or passed per invocation with `-i/--image`; empty values and invalid references are rejected). Unset
-  shows as `image = ` in `config list`.
+- `image` — fallback container image reference, e.g. `claudebox` or `my-org/agent:latest`
+  (**no default**). A project image or `-i/--image` takes precedence. `config set` rejects empty
+  values and invalid references; unset shows as `image = ` in `config list`.
 - `shell` — shell to exec in the container (default: `/bin/zsh`)
 - `tmp_dir_size` — size of the `/tmp` tmpfs (default: `100m`)
 
@@ -361,8 +364,41 @@ Normal first-run order:
 3. `makeslop init` in the project directory.
 4. `makeslop run`.
 
-Steps 2 and 3 can happen in either order. `init` only notes a missing image; `run` is the command
-that requires one. `makeslop status` reports what is still missing.
+Steps 2 and 3 can happen in either order. You can also skip step 2 and set an image in the
+project config or pass `-i/--image`. `init` only notes an unset global image; `makeslop status`
+reports what is still missing before launch.
+
+### Project images and config files
+
+`run`, `bg run`, and `status` use the first nonblank image from `-i/--image`, the selected
+project config's top-level `image:` string, and the global `image` setting. There is no built-in
+image, no automatic pull, and neither override writes global settings.
+
+By default, the main project config is the optional `.makeslop.yaml` at the registered project
+root. `-c/--config PATH` replaces that file; it does not merge with it or change the registered
+root. Relative flag paths resolve from the physical invocation directory, including when you run
+from a subdirectory. Absolute paths and files outside the project are allowed. Relative paths in
+YAML still resolve from the registered root, and the secret scan still walks that root. Joined
+projects keep their own `.makeslop.yaml` files and do not supply the image.
+
+An explicit path cannot be empty and must name a regular, non-symlink file. Missing, unreadable,
+or invalid explicit files fail with a diagnostic identifying the selection. There is no fallback
+to the default file, and `-i` does not bypass config errors.
+
+For example, set the image in `profiles/dev.yaml` under the registered root. Include any masking
+and other settings the profile should use; none are inherited from `.makeslop.yaml`.
+
+```yaml
+image: agentbox:dev
+```
+
+Run these from the project root to check or launch the same profile:
+
+```sh
+makeslop status -c profiles/dev.yaml
+makeslop run -c profiles/dev.yaml
+makeslop bg run -c profiles/dev.yaml
+```
 
 ### `.makeslop.yaml` validation
 
@@ -515,14 +551,14 @@ are secret-scanned. See [security](security.md#cache-mounts).
 
 `makeslop run` and `makeslop bg run` can mount other makeslop projects at
 `/workspace/<basename>`, next to the current project, which remains the workdir. To save joins,
-add an optional top-level list to the main project's `.makeslop.yaml`:
+add an optional top-level list to the main project's config:
 
 ```yaml
 join: ["../lib:ro", "../util"]
 ```
 
-For one-off joins, repeat `-j <path>[:ro|:rw]` on the command line. Joins from `.makeslop.yaml`
-come first in list order, followed by CLI joins in flag order.
+For one-off joins, repeat `-j <path>[:ro|:rw]` on the command line. Joins from the selected main
+config come first in list order, followed by CLI joins in flag order.
 
 ```sh
 makeslop run -j ../tools:ro
@@ -713,9 +749,11 @@ break parsing.
 
 These mounts are layered on top of the read-write project bind. See
 [security.md — Sandbox-policy protection](security.md#sandbox-policy-protection) for details and
-known residuals. Without a `.makeslop.yaml` there is no read-only bind, so the agent can create
-one (including `environments.host` entries) that takes effect on the next run; keep one in every
-project (`makeslop init` creates it).
+known residuals. Selecting an alternate config keeps an existing regular default file read-only.
+An alternate inside a mounted project is also protected as read-only unless already masked; cache
+mounts cannot replace it. Selecting an external file does not add a mount for it. If `.makeslop.yaml`
+is absent, the agent can create one (including `environments.host` entries) that takes effect on
+subsequent runs without `-c`; keep a default file in every project (`makeslop init` creates it).
 
 For secret masking and the home-directory guard, see [security.md](security.md).
 
@@ -772,7 +810,8 @@ as a CI artifact or log it without redacting them. See
   `status` found all blocking checks passing).
 - container's exit code — `makeslop run` propagates `exit N` from the container as the host's
   exit code.
-- `1` — `makeslop status` exits 1 when any blocking check (daemon, base config, image, or workspace) fails.
+- `1` — `makeslop status` exits 1 when any blocking check (daemon, base config, image, workspace,
+  or network) fails.
 - `1` — `makeslop remove` exits 1 when the workspace name is not registered.
 - `1` — any other failure: no image configured, image not found locally, no workspace registered
   for pwd, no TTY available, corrupt `settings.json`, I/O error, etc. The reason is written to
@@ -816,8 +855,8 @@ to `/bin/zsh` and `100m`:
 ```
 
 **Field notes:**
-- `image` — required before `run` (unless `-i/--image` is passed). Omitted or empty means unset;
-  it is never filled in with a default.
+- `image` — fallback used if neither `-i/--image` nor the selected project config provides an
+  image. Omitted or empty means unset; it is never filled in with a default.
 - Omitted or empty `shell`/`tmp_dir_size` fields fall back to their defaults.
 - Unknown keys are ignored and dropped the next time makeslop writes the file.
 
@@ -830,10 +869,9 @@ A bare number without a suffix is interpreted by Docker as **bytes** — `512` m
 
 ## Using a custom Docker image
 
-makeslop does not build, ship, or pull images. The image that `makeslop run` launches is whatever
-`-i/--image` names, or else the `image` setting (see
-[Docker container settings](#docker-container-settings-settingsjson)). You build or pull it
-yourself.
+makeslop does not build, ship, or pull images. `run`, `bg run`, and `status` select an image from
+`-i/--image`, the project config, or the global setting (see
+[Project images and config files](#project-images-and-config-files)). You build or pull it yourself.
 
 ### Starting from the example image
 
@@ -859,8 +897,9 @@ makeslop run
 To try an image without changing the setting, pass it for one invocation:
 
 ```sh
-makeslop run -i my-org/my-agent:dev
 makeslop status -i my-org/my-agent:dev
+makeslop run -i my-org/my-agent:dev
+makeslop bg run -i my-org/my-agent:dev
 ```
 
 `makeslop run` performs an **image-existence preflight** (a local image inspect) and launches the
