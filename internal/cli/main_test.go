@@ -63,7 +63,7 @@ func (*fakeDocker) AttachBG(context.Context, string) error { return nil }
 
 func (*fakeDocker) AttachResolvedBG(context.Context, docker.BGContainer) error { return nil }
 
-func (*fakeDocker) ExecBG(context.Context, string, []string) error { return nil }
+func (*fakeDocker) ExecBG(context.Context, string, docker.ExecOptions) error { return nil }
 
 func (*fakeDocker) SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.Writer) error {
 	return nil

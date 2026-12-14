@@ -86,8 +86,19 @@ includes all states unless you select a state with `--status` or `-f status=STAT
 For scripts, `makeslop bg ls --format json` prints one JSON object per line.
 
 Use the exact alias or full UUID with `bg attach`, `exec`, `stop`, `start`, `restart`, and `remove`.
-Use `bg ls -a` to find stopped containers that still hold their aliases. See the
-[background command reference](docs/reference.md#bg--background-terminals) for details.
+Use `bg ls -a` to find stopped containers that still hold their aliases.
+
+`bg exec` runs an explicit command without interrupting the shared terminal. Use `-T` for
+pipelines or scripts without a local TTY, and `-d` to start a command without waiting for it.
+
+```sh
+makeslop bg exec backend bash
+printf 'hello\n' | makeslop bg exec -T backend cat
+makeslop bg exec -T --interactive=false backend go test ./...
+makeslop bg exec -d backend npm run dev
+```
+
+See the [background command reference](docs/reference.md#bg--background-terminals) for details.
 
 ### Connect with SSH or Rex
 
