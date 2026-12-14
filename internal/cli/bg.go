@@ -138,9 +138,16 @@ func bgTargetCmd(verb, help string, action func(context.Context, string) error) 
 }
 
 func newBGExecCmd(deps dockerDeps) *cobra.Command {
+	var opts docker.ExecOptions
+	var noTTY bool
+
 	cmd := &cobra.Command{
-		Use:                   "exec [OPTIONS] <uuid|name> COMMAND [ARG...]",
-		Short:                 "Run a separate interactive process in a background container",
+		Use:   "exec [OPTIONS] <uuid|name> COMMAND [ARG...]",
+		Short: "Run a separate process in a background container",
+		Example: `  makeslop bg exec backend bash
+  printf 'hello\n' | makeslop bg exec -T backend cat
+  makeslop bg exec -T --interactive=false backend go test ./...
+  makeslop bg exec -d backend npm run dev`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -157,16 +164,29 @@ func newBGExecCmd(deps dockerDeps) *cobra.Command {
 				return errors.New("command is required")
 			}
 
-			return bgTTYError(deps.api.ExecBG(cmd.Context(), args[0], docker.ExecOptions{
-				Argv:        argv,
-				Interactive: true,
-				TTY:         true,
-			}))
+			if noTTY && opts.TTY && cmd.Flags().Changed("tty") {
+				return errors.New("--tty and --no-tty cannot both be true")
+			}
+
+			request := opts
+			request.Argv = argv
+			request.TTY = opts.TTY && !noTTY
+			request.Stderr = cmd.ErrOrStderr()
+
+			return bgTTYError(deps.api.ExecBG(cmd.Context(), args[0], request))
 		},
 	}
 
+	flags := cmd.Flags()
+	flags.BoolVarP(&opts.Interactive, "interactive", "i", true, "keep stdin open")
+	flags.BoolVarP(&opts.TTY, "tty", "t", true, "allocate a pseudo-TTY")
+	flags.BoolVarP(&noTTY, "no-tty", "T", false, "disable pseudo-TTY allocation")
+	flags.BoolVarP(&opts.Detach, "detach", "d", false, "start the command without waiting for it to exit")
+	flags.StringArrayVarP(&opts.Env, "env", "e", nil, "set an environment variable (repeatable)")
+	flags.StringVarP(&opts.Workdir, "workdir", "w", "", "override the command's working directory")
+
 	// After the UUID or name, flags and any additional -- belong to the child process.
-	cmd.Flags().SetInterspersed(false)
+	flags.SetInterspersed(false)
 
 	return cmd
 }

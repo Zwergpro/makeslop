@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -481,7 +482,11 @@ func TestBGExecCommand(t *testing.T) {
 	}{
 		{name: "missing command", args: []string{"backend"}, want: "command is required"},
 		{name: "separator without command", args: []string{"backend", "--"}, want: "command is required"},
-		{name: "separator before alias", args: []string{"--", "backend", "prog"}, want: "UUID or name must precede '--'"},
+		{
+			name: "separator before alias",
+			args: []string{"--", "backend", "prog"},
+			want: "UUID or name must precede '--'",
+		},
 		{name: "separator before UUID", args: []string{"--", bgTestUUID}, want: "UUID or name must precede '--'"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -510,7 +515,10 @@ func TestBGExecCommand(t *testing.T) {
 		calledTarget := p.uuid == tt.args[0] && slices.Equal(p.calls, []string{"exec"})
 		defaults := opts.Interactive && opts.TTY && !opts.Detach && opts.Env == nil && opts.Workdir == ""
 		if code != 23 || !calledTarget || !slices.Equal(opts.Argv, tt.want) || !defaults {
-			t.Errorf("exec %v: code %d, target %q, options %+v, calls %v, stderr %q", tt.args, code, p.uuid, opts, p.calls, &stderr)
+			t.Errorf(
+				"exec %v: code %d, target %q, options %+v, calls %v, stderr %q",
+				tt.args, code, p.uuid, opts, p.calls, &stderr,
+			)
 		}
 	}
 
@@ -522,6 +530,81 @@ func TestBGExecCommand(t *testing.T) {
 			t.Fatalf("help: stdout %q, error %v, calls %v; want %q and no Docker calls", out, err, p.calls, want)
 		}
 	})
+}
+
+func TestBGExecFlags(t *testing.T) {
+	base := t.TempDir()
+
+	for _, tt := range []struct {
+		name string
+		args []string
+		want docker.ExecOptions
+		err  string
+	}{
+		{name: "combined shorthand", args: []string{"-it"}, want: docker.ExecOptions{Interactive: true, TTY: true}},
+		{name: "no tty or input", args: []string{"-T", "--interactive=false"}},
+		{name: "no tty", args: []string{"-T"}, want: docker.ExecOptions{Interactive: true}},
+		{
+			name: "tty false and no tty", args: []string{"--tty=false", "-T"},
+			want: docker.ExecOptions{Interactive: true},
+		},
+		{
+			name: "tty and no tty false", args: []string{"-t", "--no-tty=false"},
+			want: docker.ExecOptions{Interactive: true, TTY: true},
+		},
+		{
+			name: "tty conflict resolves to false", args: []string{"-t", "-T", "--tty=false"},
+			want: docker.ExecOptions{Interactive: true},
+		},
+		{name: "tty conflict", args: []string{"-t", "-T"}, err: "--tty and --no-tty"},
+		{name: "reversed tty conflict", args: []string{"-T", "-t"}, err: "--tty and --no-tty"},
+		{name: "detach", args: []string{"-d"}, want: docker.ExecOptions{Interactive: true, TTY: true, Detach: true}},
+		{
+			name: "process overrides", args: []string{"-e", "A=x,y", "-e", "B=2", "-w", "/app"},
+			want: docker.ExecOptions{Interactive: true, TTY: true, Env: []string{"A=x,y", "B=2"}, Workdir: "/app"},
+		},
+		{name: "user", args: []string{"--user", "root"}, err: "unknown flag: --user"},
+		{name: "privileged", args: []string{"--privileged"}, err: "unknown flag: --privileged"},
+		{name: "index", args: []string{"--index", "2"}, err: "unknown flag: --index"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false)}
+			var stderr bytes.Buffer
+
+			argv := []string{"prog", "-T", "--", "--privileged"}
+			args := append([]string{"bg", "exec"}, tt.args...)
+			args = append(args, "backend", "--")
+			args = append(args, argv...)
+
+			cmd := newRootCmdWithDeps(base, dockerDeps{api: p})
+			cmd.SetArgs(args)
+			cmd.SetErr(&stderr)
+			err := cmd.ExecuteContext(t.Context())
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) || len(p.calls) != 0 {
+					t.Fatalf("error %v, calls %v; want %q and no Docker calls", err, p.calls, tt.err)
+				}
+
+				return
+			}
+
+			var exit *docker.ExitError
+			if !errors.As(err, &exit) || exit.Code != 23 {
+				t.Fatalf("exit: %v, want exit 23", err)
+			}
+
+			want := tt.want
+			want.Argv, want.Stderr = argv, &stderr
+			got := p.execOptions
+			if p.uuid != "backend" || !slices.Equal(p.calls, []string{"exec"}) {
+				t.Fatalf("target %q, calls %v; want backend and one exec", p.uuid, p.calls)
+			}
+
+			if !reflect.DeepEqual(got, want) || got.Stderr != &stderr {
+				t.Fatalf("options %+v, want %+v", got, want)
+			}
+		})
+	}
 }
 
 func TestBGSSHProxy(t *testing.T) {
