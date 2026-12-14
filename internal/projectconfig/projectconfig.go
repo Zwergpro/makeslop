@@ -13,8 +13,9 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/Zwergpro/makeslop/internal/config"
 	"gopkg.in/yaml.v3"
+
+	"github.com/Zwergpro/makeslop/internal/config"
 )
 
 // Stub enables secret masking but leaves all persistent mounts opt-in.
@@ -157,6 +158,7 @@ func Scaffold(root string) error {
 type Config struct {
 	// Image is the normalized project image, or empty when unset.
 	Image string
+
 	// Excludes holds file/dir masks and scan patterns. Excludes.Warnings
 	// carries human-readable notices for symlinked entries (dropped with a
 	// warning); missing entries and non-symlink wrong-type drops stay silent.
@@ -198,6 +200,7 @@ func LoadFile(root, path string) (Config, error) {
 	if path == "" {
 		return Config{}, errors.New("projectconfig: config path must not be empty")
 	}
+
 	return load(root, path, true)
 }
 
@@ -205,14 +208,17 @@ func LoadFile(root, path string) (Config, error) {
 func load(root, path string, required bool) (Config, error) {
 	isDefault := path == ""
 	displayPath := path
+
 	if isDefault {
 		path = filepath.Join(root, Filename)
 		displayPath = Filename
 	}
+
 	readError := func(err error) error {
 		if isDefault {
 			return fmt.Errorf("projectconfig: read %s: %w", Filename, err)
 		}
+
 		// The filesystem error already includes the selected path.
 		return fmt.Errorf("projectconfig: %w", err)
 	}
@@ -224,14 +230,18 @@ func load(root, path string, required bool) (Config, error) {
 		if errors.Is(err, fs.ErrNotExist) && !required {
 			return defaultConfig(), nil
 		}
+
 		return Config{}, readError(err)
 	}
+
 	if info.Mode()&fs.ModeSymlink != 0 {
 		if isDefault {
 			return Config{}, fmt.Errorf("projectconfig: %w", ErrConfigSymlink)
 		}
+
 		return Config{}, fmt.Errorf("projectconfig: %s is a symlink; expected a regular file", path)
 	}
+
 	if !info.Mode().IsRegular() {
 		return Config{}, fmt.Errorf("projectconfig: read %s: the project config must be a regular file", displayPath)
 	}
@@ -246,11 +256,13 @@ func load(root, path string, required bool) (Config, error) {
 	dec.KnownFields(true)
 
 	var schema yamlSchema
+
 	if err := dec.Decode(&schema); err != nil {
 		if errors.Is(err, io.EOF) {
 			// Empty, whitespace-only, or comment-only YAML: zero config.
 			return defaultConfig(), nil
 		}
+
 		return Config{}, fmt.Errorf("projectconfig: parse %s: %w", displayPath, err)
 	}
 
@@ -258,6 +270,7 @@ func load(root, path string, required bool) (Config, error) {
 	if err != nil && !isDefault {
 		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
+
 	return cfg, err
 }
 
