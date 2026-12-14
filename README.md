@@ -264,7 +264,8 @@ blocking network row, so it reports not ready).
 
 `makeslop run --dry-run` prints the equivalent `docker run` command without launching.
 `run` and `status` accept `-i/--image <ref>` to override the configured image.
-`makeslop run -j <path>[:ro]` also mounts another makeslop project next to the current one; see
+`makeslop run -j <path>[:ro|:rw]` also mounts another makeslop project next to the current one.
+To save joins for `run` and `bg run`, add a top-level `join:` list to `.makeslop.yaml`; see
 [Joined projects](docs/reference.md#joined-projects---join).
 
 ## Documentation

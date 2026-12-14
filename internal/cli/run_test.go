@@ -2715,6 +2715,86 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
+func TestRun_ConfigJoin(t *testing.T) {
+	f := setupJoinRun(t, emptyExcludeYAML+"join: [\"../lib:ro\"]\n", emptyExcludeYAML+"join: [\"../missing\"]\n")
+	parent := filepath.Dir(f.app)
+	util := filepath.Join(parent, "util")
+	writeFile(t, filepath.Join(util, projectconfig.Filename), emptyExcludeYAML)
+	sub := filepath.Join(f.app, "sub")
+	mkdirAll(t, sub)
+	t.Chdir(sub)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"run", []string{"run", "-n", "-j", "../../util"}},
+		{"bg run", []string{"bg", "run", "-n", "-j", "../../util"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runCmdWithDeps(t, f.baseDir, depsFrom(newFakeDocker(0, false)), tc.args...)
+			if err != nil {
+				t.Fatalf("dry run failed: %v; stderr=%q", err, stderr)
+			}
+			libIndex := strings.Index(stdout, f.lib+" (ro)")
+			utilIndex := strings.Index(stdout, util+" (rw)")
+			if libIndex < 0 || utilIndex <= libIndex {
+				t.Errorf("want configured lib (ro) before CLI util (rw); stdout:\n%s", stdout)
+			}
+		})
+	}
+
+	writeFile(t, filepath.Join(parent, "other", "lib", projectconfig.Filename), emptyExcludeYAML)
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"../../lib", "overlaps"},
+		{"../../other/lib", "collides"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			_, _, err := runCmdWithDeps(t, f.baseDir, depsFrom(newFakeDocker(0, false)), "run", "-n", "-j", tc.path)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error for -j %s = %v, want %q", tc.path, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRun_ConfigJoin_Mount(t *testing.T) {
+	f := setupJoinRun(t, emptyExcludeYAML+"join: [\"../lib:ro\"]\n", emptyExcludeYAML)
+	fc := newFakeDocker(0, true)
+	_, stderr, err := runCmdWithDeps(t, f.baseDir, depsFrom(fc), "run")
+	if err != nil {
+		t.Fatalf("run failed: %v; stderr=%q", err, stderr)
+	}
+	if !fc.Started || !hasBind(fc.LastPreview, f.lib, "/workspace/lib", true) {
+		t.Errorf("want configured read-only lib bind in the launched spec; preview:\n%s", fc.LastPreview)
+	}
+}
+
+func TestRun_ConfigJoin_DaemonPrecedence(t *testing.T) {
+	f := setupJoinRun(t, emptyExcludeYAML+"join: [\"../missing\"]\n", emptyExcludeYAML)
+	fc := newFakeDocker(0, true)
+	fc.PingErr = errors.New("connection refused")
+	_, stderr, err := runCmdWithDeps(t, f.baseDir, depsFrom(fc), "run")
+	if !fc.DaemonChecked || !errors.Is(err, errSilent) {
+		t.Fatalf("want daemon check and errSilent; checked=%v, err=%v", fc.DaemonChecked, err)
+	}
+	if !strings.Contains(stderr, "connection refused") || strings.Contains(stderr, "../missing") {
+		t.Errorf("want daemon failure before configured join error; stderr=%q", stderr)
+	}
+
+	fc = newFakeDocker(0, true)
+	_, _, err = runCmdWithDeps(t, f.baseDir, depsFrom(fc), "run", "-n")
+	if err == nil || !strings.Contains(err.Error(), `--join "../missing"`) {
+		t.Errorf("want configured path error on dry run, got %v", err)
+	}
+	if fc.DaemonChecked {
+		t.Error("dry run must not check the daemon")
+	}
+}
+
 func TestRun_Join_DryRun_SeparatorsAndMounts_NoDaemonCalls(t *testing.T) {
 	f := setupJoinRun(t, emptyExcludeYAML, emptyExcludeYAML)
 	fc := newFakeDocker(0, false)

@@ -20,7 +20,7 @@ type joinTarget struct {
 	Raw      string
 }
 
-// Check only paths here so daemon preflight still precedes config parsing.
+// Resolve and validate paths without loading the joined project configs.
 func resolveJoins(pwd, mainRoot, mainName, baseDir string, raw []string, outOfHome bool) ([]joinTarget, error) {
 	joins := make([]joinTarget, 0, len(raw))
 	for _, r := range raw {
@@ -29,36 +29,52 @@ func resolveJoins(pwd, mainRoot, mainName, baseDir string, raw []string, outOfHo
 			return nil, err
 		}
 
-		in, out := containsDir(mainRoot, j.Host), containsDir(j.Host, mainRoot)
-		switch {
-		case in && out:
-			return nil, fmt.Errorf("--join %q: is the current project", r)
-		case in:
-			return nil, fmt.Errorf("--join %q: is inside the current project", r)
-		case out:
-			return nil, fmt.Errorf("--join %q: contains the current project", r)
-		case overlaps(j.Host, baseDir):
-			return nil, fmt.Errorf("--join %q: overlaps the makeslop data dir %s", r, baseDir)
-		}
-		// Report overlap first: two mounts could expose one file under different masks.
-		var clash *joinTarget
-		for i, prev := range joins {
-			if overlaps(j.Host, prev.Host) {
-				return nil, fmt.Errorf("--join %q: overlaps --join %q", r, prev.Raw)
-			}
-			if clash == nil && j.Name == prev.Name {
-				clash = &joins[i]
-			}
-		}
-		switch {
-		case j.Name == mainName:
-			return nil, fmt.Errorf("--join %q: mount name %q collides with the current project", r, j.Name)
-		case clash != nil:
-			return nil, fmt.Errorf("--join %q: mount name %q collides with --join %q", r, j.Name, clash.Raw)
+		if err := validateJoin(mainRoot, mainName, baseDir, j, joins); err != nil {
+			return nil, err
 		}
 		joins = append(joins, j)
 	}
 	return joins, nil
+}
+
+func validateJoins(mainRoot, mainName, baseDir string, joins []joinTarget) error {
+	for i, j := range joins {
+		if err := validateJoin(mainRoot, mainName, baseDir, j, joins[:i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateJoin(mainRoot, mainName, baseDir string, j joinTarget, earlier []joinTarget) error {
+	in, out := containsDir(mainRoot, j.Host), containsDir(j.Host, mainRoot)
+	switch {
+	case in && out:
+		return fmt.Errorf("--join %q: is the current project", j.Raw)
+	case in:
+		return fmt.Errorf("--join %q: is inside the current project", j.Raw)
+	case out:
+		return fmt.Errorf("--join %q: contains the current project", j.Raw)
+	case overlaps(j.Host, baseDir):
+		return fmt.Errorf("--join %q: overlaps the makeslop data dir %s", j.Raw, baseDir)
+	}
+	// Report overlap first: two mounts could expose one file under different masks.
+	var clash *joinTarget
+	for i, prev := range earlier {
+		if overlaps(j.Host, prev.Host) {
+			return fmt.Errorf("--join %q: overlaps --join %q", j.Raw, prev.Raw)
+		}
+		if clash == nil && j.Name == prev.Name {
+			clash = &earlier[i]
+		}
+	}
+	switch {
+	case j.Name == mainName:
+		return fmt.Errorf("--join %q: mount name %q collides with the current project", j.Raw, j.Name)
+	case clash != nil:
+		return fmt.Errorf("--join %q: mount name %q collides with --join %q", j.Raw, j.Name, clash.Raw)
+	}
+	return nil
 }
 
 // pwd is physical so relative joins cannot depend on the shell's stale $PWD.
