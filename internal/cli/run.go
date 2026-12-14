@@ -194,8 +194,9 @@ func prepareLaunch(
 		return preparedLaunch{}, err
 	}
 
-	// Path checks only; join configs are parsed after the daemon preflight.
 	mainName := filepath.Base(workspaceDir)
+
+	// Check CLI paths before daemon preflight; project configs are loaded afterward.
 	joins, err := resolveJoins(pwd, workspaceRoot, mainName, baseDir, opts.JoinFlags, opts.OutOfHome)
 	if err != nil {
 		return preparedLaunch{}, err
@@ -215,6 +216,22 @@ func prepareLaunch(
 	if err != nil {
 		return preparedLaunch{}, err
 	}
+
+	if len(pcfg.Join) > 0 {
+		configuredJoins, err := resolveJoins(workspaceRoot, workspaceRoot, mainName, baseDir, pcfg.Join, opts.OutOfHome)
+		if err != nil {
+			return preparedLaunch{}, err
+		}
+
+		for _, cliJoin := range joins {
+			if err, _ := checkJoinPeers(cliJoin, configuredJoins); err != nil {
+				return preparedLaunch{}, err
+			}
+		}
+
+		joins = append(configuredJoins, joins...)
+	}
+
 	mainProj.ProjectRoot = launchRoot(mainName, workspaceRoot)
 	mainProj.Label = "project: " + workspaceRoot
 	layout := docker.Layout{Main: mainProj}

@@ -76,7 +76,7 @@ container's network is set by `network_mode` / `networks` — see
 - `--dry-run` / `-n` — print the equivalent shell command and exit without launching the container
 - `--image` / `-i <ref>` — container image to run for this invocation (overrides the `image`
   setting; not persisted)
-- `--out-of-home` — bypass the home-directory guard (for the current project and every `--join`)
+- `--out-of-home` — bypass the home-directory guard (for the current project and all joined projects)
 - `--join` / `-j <path>[:ro|:rw]` — also mount another makeslop project at
   `/workspace/<basename>`; repeatable. See [Joined projects](#joined-projects---join)
 
@@ -498,24 +498,33 @@ are secret-scanned. See [security](security.md#cache-mounts).
 
 ## Joined projects (`--join`)
 
-`makeslop run -j <path>[:ro|:rw]` mounts another makeslop project at
-`/workspace/<basename>`, next to the current project. The flag is repeatable; joins appear in
-flag order. The current project remains the workdir. The default mode is writable.
+`makeslop run` and `makeslop bg run` can mount other makeslop projects at
+`/workspace/<basename>`, next to the current project, which remains the workdir. To save joins,
+add an optional top-level list to the main project's `.makeslop.yaml`:
 
-```sh
-makeslop run -j ../lib:ro -j ../util
+```yaml
+join: ["../lib:ro", "../util"]
 ```
 
-The suffix is recognized only when the final `:` segment is `ro` or `rw`. Thus `foo:bar` is a
-path, and `foo:ro:rw` names a directory literally called `foo:ro`. Relative paths use the
-physical current directory, even when the shell's `$PWD` contains a symlink. The resolved path
-sets the mount name. The shell expands `~` in `-j ~/lib`, but generally not in `--join=~/lib`;
+For one-off joins, repeat `-j <path>[:ro|:rw]` on the command line. Joins from `.makeslop.yaml`
+come first in list order, followed by CLI joins in flag order.
+
+```sh
+makeslop run -j ../tools:ro
+```
+
+The default mode is writable. The suffix is recognized only when the final `:` segment is `ro`
+or `rw`. Thus `foo:bar` is a path, and `foo:ro:rw` names a directory literally called `foo:ro`.
+Relative configured paths resolve from the main project root. Relative CLI paths resolve from
+the physical current directory, even when the shell's `$PWD` contains a symlink. The resolved
+path sets the mount name. The shell expands `~` in `-j ~/lib`, but generally not in `--join=~/lib`;
 makeslop itself does not expand it.
 
 Each join must be a directory with a regular, non-symlinked `.makeslop.yaml`. Only its `exclude:`
 settings apply, and only within that join. Its `cache:`, `environments:`, `network_mode`, and
-`networks` settings are ignored; the current project's config controls those settings. Nonempty
-cache, environment, or network settings produce one combined notice unless `--quiet` is set.
+`networks` settings are ignored; the current project's config controls those settings. A joined
+project's `join:` list is not followed. Nonempty cache, environment, or network settings produce
+one combined notice unless `--quiet` is set.
 Ignored static cache sources are not checked for existence. Config and symlink warnings remain
 visible under `--quiet` and name the join.
 
@@ -527,10 +536,11 @@ subdirectory can escape this check. See [Joined projects in the security guide](
 The [home guard](security.md#home-directory-guard) applies to every join; one `--out-of-home`
 covers all projects.
 
-Join paths are validated before daemon preflight. Configs are parsed and scanned afterward, in
-flag order, so a down daemon takes precedence over a malformed config. A config removed between
-validation and loading fails the run. `--dry-run` performs the same path, config, and scan checks
-but skips daemon, image, and network preflight. `status` does not accept `--join`.
+CLI join paths are validated before daemon preflight. Configured join paths are resolved after
+daemon preflight and main config loading. Both sources are then validated together before joined
+configs are loaded and scanned in combined order. A joined config removed between path validation
+and loading fails the run. `--dry-run` still validates both sources, loads configs, and scans
+projects, but skips daemon, image, and network preflight. `status` does not accept `--join`.
 
 ---
 
