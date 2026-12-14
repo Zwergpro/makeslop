@@ -134,7 +134,14 @@ func renderChecks(w io.Writer, checks []statusCheck, ready bool, tty bool) {
 	}
 }
 
-func runStatus(cmd *cobra.Command, ws *workspace.Workspaces, baseDir, imageFlag string, jsonMode bool, ttyPred isTTYFunc, deps dockerDeps) error {
+func runStatus(
+	cmd *cobra.Command,
+	ws *workspace.Workspaces,
+	baseDir, imageFlag string,
+	jsonMode bool,
+	ttyPred isTTYFunc,
+	deps dockerDeps,
+) error {
 	ctx := cmd.Context()
 	stderr := cmd.ErrOrStderr()
 
@@ -167,75 +174,112 @@ func runStatus(cmd *cobra.Command, ws *workspace.Workspaces, baseDir, imageFlag 
 		}
 	}
 
-	// An explicit image can be checked despite missing or corrupt settings.
-	// Report configuration errors first; a down daemon would cost another timeout.
-	var settingsImage string
-	if loadedSettings != nil {
-		settingsImage = loadedSettings.Image
-	}
-	imageName, resolveErr := resolveImage(imageFlag, settingsImage)
-	switch {
-	case !imageSet(imageFlag) && settingsUnreadable:
-		cl.fail("image", "cannot check — settings unreadable")
-	case resolveErr != nil:
-		cl.fail("image", resolveErr.Error())
-	case !daemonUp:
-		cl.fail("image", "cannot check — daemon unreachable")
-	default:
-		imageFound, imageErr := deps.imageExistsPreflight(ctx, imageName)
-		if imageErr != nil {
-			cl.fail("image", fmt.Sprintf("error checking image %q: %v — is docker running?", imageName, imageErr))
-		} else if !imageFound {
-			cl.fail("image", imageNotFoundHint(imageName))
-		} else {
-			cl.ok("image", "")
-		}
-	}
+	// Load the profile once for image, scan, and network without moving the workspace row.
+	var (
+		workspaceRoot string
+		lookupErr     error
+		pcfg          projectconfig.Config
+		profileErr    error
+	)
 
-	// Nil settings avoid repeating the parse error in the workspace row.
-	var workspaceRoot string
 	pwd, pwdErr := resolvePwd()
-	if pwdErr != nil {
-		cl.fail("workspace", fmt.Sprintf("cannot resolve cwd: %v", pwdErr))
-	} else {
-		var lookupErr error
+
+	if pwdErr == nil {
 		workspaceRoot, _, lookupErr = ws.Lookup(loadedSettings, pwd)
-		if lookupErr != nil {
-			if errors.Is(lookupErr, workspace.ErrNotRegistered) {
-				detail := fmt.Sprintf("not registered — run 'makeslop init' in %s", pwd)
-				if loadedSettings == nil {
-					detail = "cannot check — settings unreadable"
-				}
-				cl.fail("workspace", detail)
+		if lookupErr == nil {
+			path, err := selectedConfigPath(cmd, pwd)
+			if err != nil {
+				profileErr = err
 			} else {
-				cl.fail("workspace", fmt.Sprintf("lookup error: %v", lookupErr))
+				pcfg, profileErr = loadMainConfig(workspaceRoot, path)
 			}
-		} else {
-			cl.ok("workspace", "")
 		}
 	}
 
-	// Share the config load so scan and network report the same file state.
-	if workspaceRoot != "" {
-		pcfg, pcErr := projectconfig.Load(workspaceRoot)
-		if pcErr != nil {
-			cl.warn("secret scan", fmt.Sprintf("cannot read .makeslop.yaml: %v", pcErr))
-			// run fails hard on the same file, so status must not report ready.
-			cl.fail("network", "cannot check — .makeslop.yaml not loaded (see secret scan)")
-		} else {
-			masked, _, scanErr := security.Scan(ctx, workspaceRoot, pcfg.Excludes.Patterns, pcfg.Excludes.SkipDirs)
-			if scanErr != nil {
-				cl.warn("secret scan", fmt.Sprintf("scan error: %v", scanErr))
-			} else if len(masked) > 0 {
-				cl.ok("secret scan", fmt.Sprintf("will mask %d file(s)", len(masked)))
-			} else {
-				cl.info("secret scan")
-			}
-			checkNetwork(ctx, cl, deps, daemonUp, pcfg.Network)
-		}
+	if profileErr != nil {
+		// Launch does not inspect an image with an invalid profile. Report the error in scan and network.
+		cl.info("image")
 	} else {
+		// An explicit image can be checked despite missing or corrupt settings.
+		// Report configuration errors first; a down daemon would cost another timeout.
+		var settingsImage string
+
+		if loadedSettings != nil {
+			settingsImage = loadedSettings.Image
+		}
+
+		imageName, resolveErr := resolveImage(imageFlag, pcfg.Image, settingsImage)
+
+		switch {
+		case !imageSet(imageFlag) && settingsUnreadable:
+			cl.fail("image", "cannot check — settings unreadable")
+		case resolveErr != nil:
+			cl.fail("image", resolveErr.Error())
+		case !daemonUp:
+			cl.fail("image", "cannot check — daemon unreachable")
+
+		default:
+			imageFound, imageErr := deps.imageExistsPreflight(ctx, imageName)
+			if imageErr != nil {
+				cl.fail("image", fmt.Sprintf("error checking image %q: %v — is docker running?", imageName, imageErr))
+			} else if !imageFound {
+				cl.fail("image", imageNotFoundHint(imageName))
+			} else {
+				cl.ok("image", "")
+			}
+		}
+	}
+
+	switch {
+	case pwdErr != nil:
+		cl.fail("workspace", fmt.Sprintf("cannot resolve cwd: %v", pwdErr))
+
+	case errors.Is(lookupErr, workspace.ErrNotRegistered):
+		detail := fmt.Sprintf("not registered — run 'makeslop init' in %s", pwd)
+
+		// Nil settings avoid repeating the parse error in the workspace row.
+		if loadedSettings == nil {
+			detail = "cannot check — settings unreadable"
+		}
+
+		cl.fail("workspace", detail)
+
+	case lookupErr != nil:
+		cl.fail("workspace", fmt.Sprintf("lookup error: %v", lookupErr))
+	default:
+		cl.ok("workspace", "")
+	}
+
+	switch {
+	case workspaceRoot == "":
 		cl.info("secret scan")
 		cl.info("network")
+
+	case profileErr != nil:
+		name := projectconfig.Filename
+
+		if flag := cmd.Flags().Lookup(configFlag); flag.Changed {
+			name = flag.Value.String()
+
+			if name == "" {
+				name = "--config"
+			}
+		}
+
+		cl.warn("secret scan", fmt.Sprintf("cannot read %s: %v", name, profileErr))
+		cl.fail("network", fmt.Sprintf("cannot check — %s not loaded (see secret scan)", name))
+
+	default:
+		masked, _, scanErr := security.Scan(ctx, workspaceRoot, pcfg.Excludes.Patterns, pcfg.Excludes.SkipDirs)
+		if scanErr != nil {
+			cl.warn("secret scan", fmt.Sprintf("scan error: %v", scanErr))
+		} else if len(masked) > 0 {
+			cl.ok("secret scan", fmt.Sprintf("will mask %d file(s)", len(masked)))
+		} else {
+			cl.info("secret scan")
+		}
+
+		checkNetwork(ctx, cl, deps, daemonUp, pcfg.Network)
 	}
 
 	if jsonMode {
@@ -253,6 +297,7 @@ func runStatus(cmd *cobra.Command, ws *workspace.Workspaces, baseDir, imageFlag 
 	if !cl.ready() {
 		return errSilent
 	}
+
 	return nil
 }
 
@@ -291,9 +336,12 @@ func newStatusCmd(ws *workspace.Workspaces, baseDir string, ttyPred isTTYFunc, d
 			return runStatus(cmd, ws, baseDir, image, jsonMode, ttyPred, deps)
 		},
 	}
+
 	cmd.Flags().BoolVar(&jsonMode, "json", false,
 		"emit JSON instead of human-readable output")
 	cmd.Flags().StringVarP(&image, "image", "i", "",
-		"container image to check (overrides the settings image)")
+		"container image to check (overrides project and settings images)")
+	bindConfigFlag(cmd)
+
 	return cmd
 }

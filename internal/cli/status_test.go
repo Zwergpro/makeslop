@@ -979,6 +979,148 @@ func TestStatus_WhitespaceImage_TreatedAsUnset(t *testing.T) {
 	}
 }
 
+func TestStatusProfile(t *testing.T) {
+	t.Run("image precedence", func(t *testing.T) {
+		for _, tt := range []struct {
+			name, cli, project, global, want string
+			join, alternate                  bool
+		}{
+			{name: "CLI wins", cli: "cli:dev", project: "project:dev", global: "global:dev", want: "cli:dev"},
+			{name: "project wins", cli: "  ", project: "project:dev", global: "global:dev", want: "project:dev"},
+			{name: "global fallback", project: "  ", global: "global:dev", want: "global:dev"},
+			{name: "project without global", project: "project:dev", want: "project:dev"},
+			{
+				name: "alternate image", alternate: true,
+				project: "project:dev", global: "global:dev", want: "project:dev",
+			},
+			{name: "CLI without global or project", cli: "cli:dev", want: "cli:dev"},
+			{name: "no image"},
+			{name: "join does not supply image", join: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				mainYAML := "image: '" + tt.project + "'\n"
+				if tt.join {
+					mainYAML += "join: ['../lib:ro']\n"
+				}
+
+				f := setupJoinRun(t, mainYAML, "image: project:dev\n")
+				settings, err := config.Load(f.baseDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				settings.Image = tt.global
+				if err := config.Save(f.baseDir, settings); err != nil {
+					t.Fatal(err)
+				}
+
+				args := []string{"-i", tt.cli}
+				if tt.alternate {
+					writeFile(t, filepath.Join(f.app, projectconfig.Filename), "exclude: [\n")
+					writeFile(t, filepath.Join(f.app, "dev.yaml"), mainYAML)
+					args = append(args, "-c", "dev.yaml")
+				}
+
+				fc := newFakeDocker(0, false)
+				check, result, err := statusJSONCheck(t, f.baseDir, depsFrom(fc), "image", args...)
+				if fc.ImageChecked != tt.want {
+					t.Errorf("ImageExists ref = %q, want %q", fc.ImageChecked, tt.want)
+				}
+
+				if tt.want == "" {
+					assertNotReady(t, result, err)
+					if check.State != checkFail || check.Detail != noImageDetail {
+						t.Errorf("image check = %+v, want fail %q", check, noImageDetail)
+					}
+
+					return
+				}
+
+				if err != nil || !result.Ready || check.State != checkOK {
+					t.Errorf("status must be ready with an OK image check; err=%v checks=%+v", err, result.Checks)
+				}
+			})
+		}
+	})
+
+	t.Run("selected scan and network", func(t *testing.T) {
+		base, root, _ := runCacheFixture(t)
+		writeCacheConfig(t, root, "image: global:dev\nnetworks: [default-net]\n")
+		writeFile(t, filepath.Join(root, "secret.dev"), "fixture")
+		writeFile(t, filepath.Join(root, "ignored", "secret.dev"), "fixture")
+		writeFile(t, filepath.Join(root, "sub", "dev.yaml"), `image: project:dev
+exclude:
+  scan:
+    patterns: ['*.dev']
+    skip-dirs: [ignored]
+networks: [dev-net]
+`)
+		t.Chdir(filepath.Join(root, "sub"))
+
+		fc := newFakeDocker(0, false)
+		fc.Networks = map[string]bool{"dev-net": true}
+
+		network, result, err := statusJSONCheck(t, base, depsFrom(fc), "network", "--config", "dev.yaml")
+		if err != nil || !result.Ready {
+			t.Fatalf("selected profile should be ready; err=%v checks=%+v", err, result.Checks)
+		}
+
+		if fc.ImageChecked != "project:dev" {
+			t.Errorf("ImageExists ref = %q, want project:dev", fc.ImageChecked)
+		}
+
+		if !slices.Equal(fc.NetworksInspected, []string{"dev-net"}) {
+			t.Errorf("NetworkExists calls = %v, want [dev-net]", fc.NetworksInspected)
+		}
+
+		if network.State != checkOK || network.Detail != "networks: dev-net" {
+			t.Errorf("network check = %+v, want OK for dev-net", network)
+		}
+
+		names := make([]string, 0, len(result.Checks))
+		for _, check := range result.Checks {
+			names = append(names, check.Name)
+
+			if check.Name == "secret scan" && (check.State != checkOK || check.Detail != "will mask 1 file(s)") {
+				t.Errorf("secret scan check = %+v, want OK and one masked file", check)
+			}
+		}
+
+		want := []string{"daemon", "base config", "image", "workspace", "secret scan", "network"}
+		if !slices.Equal(names, want) {
+			t.Errorf("check order = %v, want %v", names, want)
+		}
+	})
+
+	for _, name := range []string{"missing.yaml", "invalid.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			base, root, _ := runCacheFixture(t)
+			writeFile(t, filepath.Join(root, "invalid.yaml"), "image: 'not an image'\n")
+
+			fc := newFakeDocker(0, false)
+			network, result, err := statusJSONCheck(t, base, depsFrom(fc), "network", "-c", name, "-i", "cli:dev")
+			assertNotReady(t, result, err)
+
+			wantNetwork := "cannot check — " + name + " not loaded (see secret scan)"
+			if network.State != checkFail || network.Detail != wantNetwork {
+				t.Errorf("network check = %+v, want fail %q", network, wantNetwork)
+			}
+
+			hasScanWarning := slices.ContainsFunc(result.Checks, func(check statusCheck) bool {
+				return check.Name == "secret scan" && check.State == checkWarn &&
+					strings.Contains(check.Detail, "cannot read "+name+":")
+			})
+			if !hasScanWarning {
+				t.Errorf("want secret scan warning naming %s; checks=%+v", name, result.Checks)
+			}
+
+			if fc.ImageChecked != "" {
+				t.Errorf("ImageExists must not run with an invalid profile; got ref %q", fc.ImageChecked)
+			}
+		})
+	}
+}
+
 // ── network row ───────────────────────────────────────────────────────────────
 
 const (

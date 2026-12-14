@@ -12,15 +12,15 @@ The CLI lives in `internal/cli`. It loads settings and project configuration, ch
 
 ### Mount order
 
-`BuildInputs.Layout.Main` is the writable main project. Joins from `.makeslop.yaml` follow in list order, then CLI joins in flag order. The CLI resolves each host and container root once and passes the same `docker.Layout` to cache validation and spec construction. Both reject relative host roots and require clean, absolute container paths. Mounts are added in this order:
+`BuildInputs.Layout.Main` is the writable main project. Joins from the selected project config follow in list order, then CLI joins in flag order. The CLI resolves each host and container root once and passes the same `docker.Layout` to cache validation and spec construction. Both reject relative host roots and require clean, absolute container paths. Mounts are added in this order:
 
 1. Main-project root.
-2. Main-project policy mounts: a read-only `.makeslop.yaml` bind and a `.git/hooks` tmpfs when applicable.
+2. Main-project policy mounts: read-only config binds and a `.git/hooks` tmpfs when applicable.
 3. Explicit `BuildInputs.CacheMounts`, ordered shared, local, static.
 4. Main-project secret masks.
-5. Each join's root, writable policy mounts, and masks.
+5. Each join's root, policy mounts if writable, and masks.
 
-Masks must follow the mounts they cover. A `/dev/null` mask for `.makeslop.yaml` is dropped when it would hide the read-only config bind. Read-only joins need no policy mounts, though their config may still be masked. Cache mounts apply only to the main project.
+Masks must follow the mounts they cover. In a writable project mount, a regular `.makeslop.yaml` keeps its read-only bind even with `-c`; a `/dev/null` mask that would hide the bind is dropped. An alternate config inside a writable project mount gets its own read-only bind unless masked. Selecting a file outside the mounted projects adds no mount for it. Read-only joins need no policy mounts, though their config may still be masked. Cache mounts apply only to the main project.
 
 ### Cache resolution and preparation
 
@@ -84,7 +84,7 @@ and the [user-managed setup](../README.md#connect-with-ssh-or-rex).
 
 CLI preflight calls have a 10-second timeout; interactive `Run` has no deadline. `networkPreflight` skips unset and built-in modes, inspects `container:` targets and named networks, and reports errors under the corresponding YAML key. Dry runs skip daemon preflight.
 
-`resolveImage` chooses `-i/--image` before the saved image. There is no default or automatic pull. It validates the reference before workspace lookup so an invalid setting fails consistently, including in dry runs.
+Launch looks up the workspace first. For a registered workspace, it loads the selected config before resolving the image. `resolveImage` validates the first nonblank image from `-i/--image`, the selected project's `image:`, then global settings, including in dry runs. A CLI image does not bypass config errors. There is no default or automatic pull. `status` also loads the selected config once for image, scan, and network checks without reordering its reported checks.
 
 `runWithExitCode` passes through `docker.ExitError.Code`, including signal-derived codes such as 137. Other errors exit 1; `errSilent` avoids printing a message already shown by the command.
 
@@ -92,7 +92,7 @@ CLI preflight calls have a 10-second timeout; interactive `Run` has no deadline.
 
 `~/.makeslop/settings.json` has no schema version. `config.Load` defaults the shell and tmpfs size, while the image remains unset. Unknown keys disappear on the next save, so schema changes should add compatible fields and load-time defaults. Read-modify-write operations use `config.Update` and `config.WithLock`; nesting `WithLock` deadlocks.
 
-`internal/security.Scan` walks the project with basename globs from `.makeslop.yaml`. Empty patterns skip the walk. Matching symlinks are reported but cannot be masked because `WalkDir` does not follow them. Walk errors abort the launch so unreadable paths cannot silently bypass masking. `init` seeds scan defaults; existing project files are never rewritten.
+`-c/--config PATH` replaces the main project's `.makeslop.yaml`, including all masking rules. YAML paths still resolve from the workspace root, and joins still load their own `.makeslop.yaml` for exclusions, not image selection. `internal/security.Scan` walks each project root with basename globs from its loaded config. Empty patterns skip the walk. Matching symlinks are reported but cannot be masked because `WalkDir` does not follow them. Walk errors abort the launch so unreadable paths cannot silently bypass masking. `init` seeds scan defaults; existing project files are never rewritten.
 
 The project targets POSIX systems. TTY and signal tests use package-local `skipNonPOSIX` helpers.
 

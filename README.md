@@ -8,7 +8,7 @@ for example, Claude Code or Pi.
 
 ## What & why
 
-makeslop gives each project its own container launched from a single shared base image. The agent
+makeslop gives each project its own container launched from an image you choose. The agent
 gets your source tree plus the persistent mounts you explicitly configure: shared directories,
 project-local directories, or existing host files/directories. There are no implicit agent-state
 mounts or host environment variables; configure mounts under `cache` and variables under
@@ -20,7 +20,7 @@ Why use it:
 - **Agent-neutral** — run your preferred agent inside the container; makeslop handles the sandbox,
   not the agent itself.
 - **Bring your own image** — makeslop does not build images. Point it at any image you build or
-  pull (`makeslop config set image <ref>`, or `-i/--image` per invocation).
+  pull (a global `makeslop config set image <ref>`, a project `image:`, or `-i/--image`).
   [`examples/claudebox/Dockerfile`](examples/claudebox/Dockerfile) is a starting point. See
   [Using a custom Docker image](docs/reference.md#using-a-custom-docker-image).
 
@@ -46,7 +46,7 @@ for each tagged version (built with [GoReleaser](https://goreleaser.com)).
 #    This example uses the included Dockerfile; run from a clone of this repo.
 docker build -t agentbox examples/claudebox
 
-# 2. Tell makeslop which image to use
+# 2. Set a global fallback image
 makeslop config set image agentbox
 
 # 3. From your project directory — register the project and seed ~/.makeslop/
@@ -61,9 +61,8 @@ makeslop run
 Use your own Dockerfile to install the agent and tools you need. The included Dockerfile is
 only an example, not a required image or agent choice.
 
-The image has no default. If none is configured, `run` fails, `status` reports ✗, and `init`
-prints a note — each pointing at `makeslop config set image <ref>`. Override the configured image
-for one invocation with `-i/--image` (`makeslop run -i myimage:dev`). makeslop never pulls images:
+There is no default image. `run` and `bg run` fail and `status` reports not ready if no image
+is selected. `init` only prints a note if the global image is unset. makeslop never pulls images:
 a missing local image fails with a "build or pull it" hint (e.g. `docker pull <ref>`).
 
 ## Background terminals
@@ -169,8 +168,33 @@ through a `container:proxy` sidecar); see [Configuration](#configuration) and
 
 ## Configuration
 
-`makeslop init` creates a `.makeslop.yaml` at the project root. Edit it to control secret masking
-and directory/file exclusions. Persistent mounts are opt-in, for example:
+`makeslop init` creates a `.makeslop.yaml` at the project root. Edit it to control the project
+image, secret masking, and directory/file exclusions. `run`, `bg run`, and `status` use the first
+nonblank image from `-i/--image`, the selected file's `image:`, and the global setting.
+
+Without `-c`, these commands read the optional `.makeslop.yaml` at the registered project root.
+Use `-c/--config PATH` to replace it rather than merge with it. Relative flag paths are resolved
+from the directory where you invoke makeslop; relative YAML paths are resolved from the registered
+project root. An explicit config must be a regular, non-symlink file with valid YAML and settings.
+If it is missing or invalid, the command fails without falling back, even with `-i`.
+
+For example, after building or pulling `agentbox:dev`, set the image in `profiles/dev.yaml`
+under your registered project. Include any masking and other settings you want the profile to use:
+
+```yaml
+image: agentbox:dev
+```
+
+From the project root, check or launch that same profile:
+
+```sh
+makeslop status -c profiles/dev.yaml
+makeslop run -c profiles/dev.yaml
+makeslop bg run -c profiles/dev.yaml
+```
+
+See [Project images and config files](docs/reference.md#project-images-and-config-files).
+Persistent mounts are opt-in, for example:
 
 ```yaml
 cache:
@@ -242,7 +266,7 @@ makeslop only attaches: it never creates networks or containers. A missing netwo
 network row. Absent keys = Docker's default bridge. See
 [docs/reference.md](docs/reference.md#container-networking-network_mode--networks-in-makeslopyaml).
 
-Global settings (`~/.makeslop/settings.json`) control the image (required, no default), shell, and `/tmp` size:
+Global settings (`~/.makeslop/settings.json`) control the fallback image, shell, and `/tmp` size:
 ```
 makeslop config set image agentbox
 makeslop config set shell /bin/zsh
@@ -257,9 +281,9 @@ Walk errors are fatal — if makeslop cannot prove a directory is secret-free it
 See [docs/security.md](docs/security.md) for the full masking spec and home-directory guard.
 
 Scan patterns must be basename globs (e.g. `*.pem`); a pattern containing `/` (e.g.
-`secrets/*.pem`) is a hard error at load time. `.makeslop.yaml` must be a regular file: a symlink
-is rejected by `run` and `init` (`status` shows the error as a secret-scan warning and fails the
-blocking network row, so it reports not ready).
+`secrets/*.pem`) is a hard error at load time. A selected project config must be a regular file:
+`run` and `bg run` reject symlinks. `status` shows config errors as a secret-scan warning and fails
+its network check, so it reports not ready. `init` also rejects a symlinked `.makeslop.yaml`.
 
 ## Commands
 
@@ -274,9 +298,9 @@ blocking network row, so it reports not ready).
 | `makeslop version` | Print the build version |
 
 `makeslop run --dry-run` prints the equivalent `docker run` command without launching.
-`run` and `status` accept `-i/--image <ref>` to override the configured image.
+`run`, `bg run`, and `status` accept `-i/--image <ref>` and `-c/--config PATH`.
 `makeslop run -j <path>[:ro|:rw]` also mounts another makeslop project next to the current one.
-To save joins for `run` and `bg run`, add a top-level `join:` list to `.makeslop.yaml`; see
+To save joins for `run` and `bg run`, add a top-level `join:` list to the project config; see
 [Joined projects](docs/reference.md#joined-projects---join).
 
 ## Documentation

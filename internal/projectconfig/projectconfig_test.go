@@ -93,6 +93,152 @@ func TestLoad_MissingFile(t *testing.T) {
 	}
 }
 
+func TestLoadFile(t *testing.T) {
+	skipNonPOSIX(t, "symlinks required; POSIX-only per CLAUDE.md")
+
+	root := evalSymlinks(t, t.TempDir())
+	profiles := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(root, Filename), []byte("image: agentbox:default\n"), 0o644); err != nil {
+		t.Fatalf("write default config: %v", err)
+	}
+
+	writeProfile := func(t *testing.T, content string) string {
+		t.Helper()
+
+		path := filepath.Join(t.TempDir(), "profile.yaml")
+
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write profile: %v", err)
+		}
+
+		return path
+	}
+
+	checkError := func(t *testing.T, path, wantErr string) error {
+		t.Helper()
+
+		_, err := LoadFile(root, path)
+		if err == nil {
+			t.Fatalf("LoadFile(%q) succeeded, want error", path)
+		}
+
+		if !strings.Contains(err.Error(), path) {
+			t.Errorf("LoadFile error %q does not name selected path %q", err, path)
+		} else if path != "" && strings.Count(err.Error(), path) != 1 {
+			t.Errorf("LoadFile error %q repeats selected path %q", err, path)
+		}
+
+		if wantErr != "" && !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("LoadFile error %q does not contain %q", err, wantErr)
+		}
+
+		return err
+	}
+
+	t.Run("image and root-relative excludes", func(t *testing.T) {
+		secret := filepath.Join(root, "secret.txt")
+
+		if err := os.WriteFile(secret, nil, 0o600); err != nil {
+			t.Fatalf("write exclusion target: %v", err)
+		}
+
+		path := writeProfile(t, "image: ' agentbox:dev '\nexclude:\n  files: [secret.txt]\n")
+		cfg, err := LoadFile(root, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if cfg.Image != "agentbox:dev" {
+			t.Errorf("Image = %q, want agentbox:dev", cfg.Image)
+		}
+
+		if want := []string{secret}; !slices.Equal(cfg.Excludes.Files, want) {
+			t.Errorf("Excludes.Files = %v, want %v", cfg.Excludes.Files, want)
+		}
+	})
+
+	t.Run("blank image", func(t *testing.T) {
+		cfg, err := LoadFile(root, writeProfile(t, "image: '   '\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if cfg.Image != "" {
+			t.Errorf("Image = %q, want unset", cfg.Image)
+		}
+	})
+
+	t.Run("empty YAML", func(t *testing.T) {
+		cfg, err := LoadFile(root, writeProfile(t, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !reflect.DeepEqual(cfg, Config{}) {
+			t.Errorf("Config = %#v, want zero config", cfg)
+		}
+	})
+
+	t.Run("empty path", func(t *testing.T) {
+		checkError(t, "", "config path must not be empty")
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		path := filepath.Join(profiles, "missing.yaml")
+		if err := checkError(t, path, ""); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("LoadFile error = %v, want fs.ErrNotExist", err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		checkError(t, profiles, "regular file")
+	})
+
+	t.Run("not a directory", func(t *testing.T) {
+		checkError(t, filepath.Join(writeProfile(t, ""), "nested.yaml"), "")
+	})
+
+	t.Run("live symlink", func(t *testing.T) {
+		path := filepath.Join(profiles, "live.yaml")
+
+		if err := os.Symlink(writeProfile(t, ""), path); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		checkError(t, path, "symlink")
+	})
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		path := filepath.Join(profiles, "dangling.yaml")
+
+		if err := os.Symlink(filepath.Join(profiles, "missing.yaml"), path); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		checkError(t, path, "symlink")
+	})
+
+	cases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"malformed YAML", "exclude: [\n", "yaml:"},
+		{"unknown key", "unknown: []\n", "field unknown not found"},
+		{"invalid image", "image: 'not an image'\n", "invalid image reference"},
+		{"cross-list duplicate", "exclude:\n  files: [ghost]\n  dirs: [ghost]\n", "listed in both"},
+		{"invalid cache", "cache: {typo: []}\n", "unknown cache key"},
+		{"invalid environment", "environments: {host: TOKEN}\n", "environments.host must be a list"},
+		{"invalid network", "network_mode: host\nnetworks: [dev]\n", "set either network_mode or networks"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkError(t, writeProfile(t, tc.content), tc.wantErr)
+		})
+	}
+}
+
 func TestLoad_DefaultStub_RoundTrips(t *testing.T) {
 	skipNonPOSIX(t, "symlinks required; POSIX-only per CLAUDE.md")
 	root := evalSymlinks(t, t.TempDir())

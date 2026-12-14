@@ -16,16 +16,18 @@ func imageSet(s string) bool {
 	return strings.TrimSpace(s) != ""
 }
 
-func resolveImage(flagVal, settingsImage string) (string, error) {
-	for _, v := range []string{flagVal, settingsImage} {
+func resolveImage(flagVal, projectImage, settingsImage string) (string, error) {
+	for _, v := range []string{flagVal, projectImage, settingsImage} {
 		ref, err := config.NormalizeImage(v)
 		if err != nil {
 			return "", err
 		}
+
 		if ref != "" {
 			return ref, nil
 		}
 	}
+
 	return "", errNoImage
 }
 

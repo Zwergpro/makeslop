@@ -32,6 +32,9 @@ type Project struct {
 	// Set only for an existing file; a missing bind source fails container creation.
 	ProtectConfig bool
 
+	// Canonical project-relative path; empty for the default or a file outside this mount.
+	AlternateConfig string
+
 	// Only directory-backed .git can have hooks masked within this mount.
 	MaskGitHooks bool
 }
@@ -105,24 +108,60 @@ func projectBind(p Project) Mount {
 	return Mount{Type: MountBind, Host: p.HostRoot, Container: p.ContainerRoot, ReadOnly: p.ReadOnly}
 }
 
+const gitHooksPath = ".git/hooks"
+
 func projectSandbox(p Project) []Mount {
 	var mounts []Mount
-	workspacePath := p.ContainerRoot
+
 	if p.ProtectConfig {
-		mounts = append(mounts, Mount{
-			Type:      MountBind,
-			Host:      filepath.Join(p.HostRoot, projectconfig.Filename),
-			Container: workspacePath + "/" + projectconfig.Filename,
-			ReadOnly:  true,
-		})
+		mounts = append(mounts, projectConfigBind(p, projectconfig.Filename))
 	}
+
+	hasAlternate := p.AlternateConfig != "" && p.AlternateConfig != projectconfig.Filename
+	if hasAlternate && !alternateConfigMasked(p) {
+		mounts = append(mounts, projectConfigBind(p, p.AlternateConfig))
+	}
+
 	if p.MaskGitHooks {
 		mounts = append(mounts, Mount{
 			Type:      MountTmpfs,
-			Container: workspacePath + "/.git/hooks",
+			Container: p.ContainerRoot + "/" + gitHooksPath,
 		})
 	}
+
 	return mounts
+}
+
+func projectConfigBind(p Project, relative string) Mount {
+	return Mount{
+		Type:      MountBind,
+		Host:      filepath.Join(p.HostRoot, relative),
+		Container: path.Join(p.ContainerRoot, filepath.ToSlash(relative)),
+		ReadOnly:  true,
+	}
+}
+
+func alternateConfigMasked(p Project) bool {
+	relative := filepath.ToSlash(p.AlternateConfig)
+	underHooks := relative == gitHooksPath || strings.HasPrefix(relative, gitHooksPath+"/")
+	if p.MaskGitHooks && underHooks {
+		return true
+	}
+
+	host := filepath.Join(p.HostRoot, p.AlternateConfig)
+
+	if slices.Contains(p.MaskedFiles, host) {
+		return true
+	}
+
+	for _, dir := range p.MaskedDirs {
+		fromDir, err := filepath.Rel(dir, host)
+		if err == nil && filepath.IsLocal(fromDir) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // A config mask would override the read-only policy bind because Docker applies
