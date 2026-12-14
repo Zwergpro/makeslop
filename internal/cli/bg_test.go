@@ -159,6 +159,12 @@ func (p *bgPolicyProbe) CheckTTY() error {
 	return p.bgCLIProbe.CheckTTY()
 }
 
+func (p *bgPolicyProbe) Run(ctx context.Context, s docker.ForegroundSpec) error {
+	p.trace = append(p.trace, "run")
+
+	return p.fakeDocker.Run(ctx, s)
+}
+
 func (p *bgPolicyProbe) RunBG(ctx context.Context, s docker.BackgroundSpec) error {
 	p.trace = append(p.trace, "run")
 

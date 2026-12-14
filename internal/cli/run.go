@@ -100,18 +100,29 @@ func reportScanResults(stderr, chrome io.Writer, root string, join bool, masked,
 
 // Requiring a join's config again closes the gap between path validation and
 // loading: removal cannot silently disable its masks.
-func loadProject(ctx context.Context, stderr, chrome io.Writer, root string, join bool) (docker.Project, projectconfig.Config, error) {
-	load, prefix := projectconfig.Load, ""
-	if join {
-		load, prefix = projectconfig.LoadExisting, "join "+root+": "
+func loadJoinedProject(ctx context.Context, stderr, chrome io.Writer, root string) (docker.Project, error) {
+	pcfg, err := projectconfig.LoadExisting(root)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return docker.Project{}, errNotProject
+		}
+
+		return docker.Project{}, err
 	}
 
-	pcfg, err := load(root)
-	if join && errors.Is(err, fs.ErrNotExist) {
-		return docker.Project{}, projectconfig.Config{}, errNotProject
-	}
-	if err != nil {
-		return docker.Project{}, projectconfig.Config{}, err
+	return scanProject(ctx, stderr, chrome, root, pcfg, true)
+}
+
+func scanProject(
+	ctx context.Context,
+	stderr, chrome io.Writer,
+	root string,
+	pcfg projectconfig.Config,
+	join bool,
+) (docker.Project, error) {
+	prefix := ""
+	if join {
+		prefix = "join " + root + ": "
 	}
 
 	for _, w := range pcfg.Excludes.Warnings {
@@ -127,8 +138,9 @@ func loadProject(ctx context.Context, stderr, chrome io.Writer, root string, joi
 
 	masked, symlinkMatches, err := security.Scan(ctx, root, pcfg.Excludes.Patterns, pcfg.Excludes.SkipDirs)
 	if err != nil {
-		return docker.Project{}, projectconfig.Config{}, err
+		return docker.Project{}, err
 	}
+
 	reportScanResults(stderr, chrome, root, join, masked, symlinkMatches)
 
 	protect, maskHooks := sandboxMountGates(root)
@@ -138,7 +150,7 @@ func loadProject(ctx context.Context, stderr, chrome io.Writer, root string, joi
 		MaskedDirs:    pcfg.Excludes.Dirs,
 		ProtectConfig: protect,
 		MaskGitHooks:  maskHooks,
-	}, pcfg, nil
+	}, nil
 }
 
 type launchOptions struct {
@@ -175,28 +187,47 @@ func prepareLaunch(
 		return preparedLaunch{}, err
 	}
 
-	// Resolve the image first so an unregistered workspace cannot hide a
-	// missing image setting.
-	image, err := resolveImage(opts.ImageFlag, s.Image)
-	if err != nil {
-		return preparedLaunch{}, err
+	workspaceRoot, workspaceDir, lookupErr := ws.Lookup(s, pwd)
+
+	var (
+		configPath string
+		pcfg       projectconfig.Config
+		profileErr error
+	)
+
+	if lookupErr == nil {
+		configPath, err = selectedConfigPath(cmd, pwd)
+		if err != nil {
+			return preparedLaunch{}, err
+		}
+
+		pcfg, profileErr = loadMainConfig(workspaceRoot, configPath)
 	}
 
-	workspaceRoot, workspaceDir, err := ws.Lookup(s, pwd)
-	if errors.Is(err, workspace.ErrNotRegistered) {
+	// If unregistered, the empty project image preserves missing-image precedence.
+	var image string
+	if profileErr == nil {
+		image, err = resolveImage(opts.ImageFlag, pcfg.Image, s.Image)
+		if err != nil {
+			return preparedLaunch{}, err
+		}
+	}
+
+	if errors.Is(lookupErr, workspace.ErrNotRegistered) {
 		fmt.Fprintf(cmd.ErrOrStderr(),
 			"makeslop: no workspace registered for %s — run 'makeslop init' to register it\n",
 			pwd)
 
 		return preparedLaunch{}, errSilent
 	}
-	if err != nil {
-		return preparedLaunch{}, err
+
+	if lookupErr != nil {
+		return preparedLaunch{}, lookupErr
 	}
 
 	mainName := filepath.Base(workspaceDir)
 
-	// Check CLI paths before daemon preflight; project configs are loaded afterward.
+	// Check CLI joins before daemon preflight; their configs are loaded afterward.
 	joins, err := resolveJoins(pwd, workspaceRoot, mainName, baseDir, opts.JoinFlags, opts.OutOfHome)
 	if err != nil {
 		return preparedLaunch{}, err
@@ -212,7 +243,12 @@ func prepareLaunch(
 		}
 	}
 
-	mainProj, pcfg, err := loadProject(cmd.Context(), cmd.ErrOrStderr(), chrome, workspaceRoot, false)
+	// The image can come from the profile, but CLI join and daemon errors still take precedence over profile errors.
+	if profileErr != nil {
+		return preparedLaunch{}, profileErr
+	}
+
+	mainProj, err := scanProject(cmd.Context(), cmd.ErrOrStderr(), chrome, workspaceRoot, pcfg, false)
 	if err != nil {
 		return preparedLaunch{}, err
 	}
@@ -233,15 +269,18 @@ func prepareLaunch(
 	}
 
 	mainProj.ProjectRoot = launchRoot(mainName, workspaceRoot)
+	mainProj.AlternateConfig = alternateConfigPath(workspaceRoot, configPath)
 	mainProj.Label = "project: " + workspaceRoot
 	layout := docker.Layout{Main: mainProj}
 
 	for _, j := range joins {
-		p, _, err := loadProject(cmd.Context(), cmd.ErrOrStderr(), chrome, j.Host, true)
+		p, err := loadJoinedProject(cmd.Context(), cmd.ErrOrStderr(), chrome, j.Host)
 		if err != nil {
 			return preparedLaunch{}, fmt.Errorf("join %s: %w", j.Host, err)
 		}
+
 		p.ProjectRoot = launchRoot(j.Name, j.Host)
+		p.AlternateConfig = alternateConfigPath(j.Host, configPath)
 		p.ReadOnly = j.ReadOnly
 		p.Label = j.label()
 		layout.Joins = append(layout.Joins, p)
@@ -339,12 +378,13 @@ func newRunCmd(ws *workspace.Workspaces, baseDir string, deps dockerDeps) *cobra
 }
 
 func bindLaunchFlags(cmd *cobra.Command, opts *launchOptions) {
+	bindConfigFlag(cmd)
 	cmd.Flags().BoolVarP(&opts.DryRun, "dry-run", "n", false,
 		"print the docker run command instead of executing it")
 	cmd.Flags().BoolVar(&opts.OutOfHome, "out-of-home", false,
 		"allow running outside the user's home directory")
 	cmd.Flags().StringVarP(&opts.ImageFlag, "image", "i", "",
-		"container image to run (overrides the settings image)")
+		"container image to run (overrides project and settings images)")
 	cmd.Flags().StringArrayVarP(&opts.JoinFlags, "join", "j", nil,
 		"mount another makeslop project at /workspace/<basename>; `path[:ro|:rw]`, repeatable (default rw)")
 }

@@ -4,14 +4,14 @@ For container hardening flags, see the [runtime reference](reference.md#in-conta
 
 ## Secret masking
 
-Before launching the container, `makeslop` scans for secret files under the project root using a
-native Go `filepath.WalkDir` walk driven entirely by the project's `.makeslop.yaml`. Each matched
-file is overlaid with `/dev/null` inside the container — the agent sees a zero-byte file at that
-path instead of the real credential.
+Before launching the container, `makeslop` scans the project root with Go's `filepath.WalkDir`
+using `exclude.scan` from the selected project config. Matched files are overlaid with `/dev/null`
+inside the container, subject to the exceptions below.
 
-Scanning is configured by `exclude.scan` in `.makeslop.yaml`. Missing or empty patterns
-disable the scan; explicit `exclude.files` masks still apply. `makeslop init` writes active
-patterns and skip directories into new project configs. The full template appears under
+The default config is `.makeslop.yaml` at the registered project root. `-c/--config PATH` replaces
+it entirely, including all scan patterns and explicit file and directory masks. The scan and YAML
+paths still use the registered root. Missing or empty patterns disable the scan, not explicit
+masks. `makeslop init` writes active patterns and skip directories into new project configs; see
 [Project-local exclusions](#project-local-exclusions).
 
 Patterns are basename globs (`filepath.Match`). Matching symlinks remain unmasked because
@@ -33,7 +33,7 @@ walked. Secrets inside skipped directories — for example, credentials embedded
 `node_modules/`, or private keys accidentally committed and reachable via `vendor/` — are the
 user's responsibility.
 
-To widen the scan guarantee, remove entries from `exclude.scan.skip-dirs` in `.makeslop.yaml`. The
+To widen the scan guarantee, remove entries from `exclude.scan.skip-dirs` in the selected config. The
 trade-off is a longer pre-launch walk on large trees. The default skip list (`.git`, `node_modules`,
 `vendor`, `.venv`) is chosen to balance performance against the most common secret locations; `.git`
 in particular is skipped because it is almost always benign and scanning it would be very slow on
@@ -57,7 +57,7 @@ or control it; the UUID is an identifier, not a credential. Attached clients sha
 and output. Docker's configured logging driver may retain terminal output, so avoid printing secrets.
 
 `bg start` and `bg restart` reuse the container's original mounts and do not scan for newly added
-secrets or reload `.makeslop.yaml`. Manually stop and recreate the container with `bg run` to apply
+secrets or reload the project config. Manually stop and recreate the container with `bg run` to apply
 new masks. While the old container exists, its writable layer persists; removing it does not remove
 bind-mounted data or daemon-managed logs outside its lifecycle.
 
@@ -101,8 +101,8 @@ cache:
   static: []
 ```
 
-Edit this file to control scanning and hide additional directories and files from the container on
-every `makeslop run` invocation:
+Edit this file (or the config selected with `-c`) to control scanning and hide additional
+directories and files from the container:
 
 - Entries under `exclude.scan.patterns` are **basename globs only** — patterns must not contain a
   `/` path separator. `makeslop` matches each pattern against the file's *name* (e.g. `secret.pem`),
@@ -110,7 +110,7 @@ every `makeslop run` invocation:
   `**/*.env` are rejected with a hard error at startup (see
   [Path-style patterns rejected](#path-style-patterns-rejected)
   below). Use basename forms: `*.pem`, `*.env`.
-  Remove all patterns to disable secret masking entirely.
+  Remove all patterns to disable scan-based masking.
 - Entries under `exclude.scan.skip-dirs` are bare directory names pruned during the walk.
 - Entries under `exclude.dirs` are mounted as an empty in-memory tmpfs, so the container sees an
   empty directory at that path instead of the real contents.
@@ -179,21 +179,20 @@ exclude:
     - config/credentials.json
 ```
 
-### Symlinked `.makeslop.yaml` rejected
+### Symlinked config files rejected
 
-`makeslop run` and `makeslop init` reject a `.makeslop.yaml` that is a symlink (dangling or
-live) with a hard error (`makeslop status` shows it as a secret-scan warning and fails the blocking
-network row, so it reports not ready):
+`makeslop run` rejects a selected config that is a symlink (dangling or live), and `makeslop init`
+rejects a symlinked `.makeslop.yaml`. `makeslop status` reports a symlinked selection as a
+secret-scan warning and fails the blocking network row, so it reports not ready. For the default
+file, the error is:
 
 ```
 projectconfig: .makeslop.yaml is a symlink — the project config must be a regular file
 ```
 
-**Why:** following a dangling symlink returns `ENOENT`, which would look like "no config present"
-and silently drop all scan patterns. Even a live symlink to a valid
-file is rejected because the sandbox-policy read-only bind is never created for a symlinked
-config (a symlink bind-mount does not protect the file contents). Consistent
-rejection at load time prevents a split-brain state where the file is loaded but not protected.
+**Why:** following a dangling symlink for the optional default config returns `ENOENT`, which
+would look like "no config present" and silently drop all scan patterns. Even a live symlink to a
+valid file is rejected because a symlink bind-mount does not protect the file contents.
 
 **Fix:** replace the symlink with a regular file:
 
@@ -209,15 +208,16 @@ cp "$(readlink .makeslop.yaml)" .makeslop.yaml.tmp && mv .makeslop.yaml.tmp .mak
 
 ---
 
-**YAML parse errors are hard failures.** Any unknown field in `.makeslop.yaml` causes a
+**YAML parse errors are hard failures.** Any unknown field in the selected config causes a
 strict-decode error that aborts `makeslop run` before a container starts. Container networking is
 set with `network_mode` / `networks` (see [Network egress](#network-egress)).
 
 **Reserved paths.** `.makeslop.yaml` remains protected and cannot be explicitly excluded.
 Names such as `.claude`, `.codex`, `docs`, and `CLAUDE.md` are no longer reserved by default.
 However, explicit exclusions that overlap configured cache destinations fail, even if the
-excluded host path is missing. Cache destinations also cannot overlap policy config or Git-hook
-paths, replace project/home roots, target a joined project, or replace runtime infrastructure.
+excluded host path is missing. Cache destinations also cannot overlap policy config paths (including
+a selected alternate inside a project mount) or Git-hook paths, replace project/home roots,
+target a joined project, or replace runtime infrastructure.
 
 **Symlink warnings.** If an entry in `exclude.files` or `exclude.dirs` is a symlink on the host,
 it is dropped from masking and a warning is printed to stderr:
@@ -237,16 +237,17 @@ container from escaping its sandbox:
 
 ### Config file read-only bind
 
-When `.makeslop.yaml` exists at the project root, `makeslop run` re-mounts it **read-only** over
-itself inside the container (a bind mount layered on top of the read-write project bind). This
-prevents the agent from modifying the file that controls scan patterns, reserved paths, and secret
-masking — it cannot relax its own sandbox policy.
+An existing regular `.makeslop.yaml` at the project root is bind-mounted **read-only** over the
+writable project bind, even when `-c` selects a different file. A scan match for `.makeslop.yaml`
+is dropped where this bind is present.
 
-When `.makeslop.yaml` is absent, the read-only bind is skipped (a missing bind source would fail
-container create). The project root is still mounted read-write, so the agent can **create**
-`.makeslop.yaml`, and makeslop loads it on the next `makeslop run` like any other project config.
-That includes `environments.host` entries, which copy host secrets (for example
-`AWS_SECRET_ACCESS_KEY` or `GITHUB_TOKEN`) into the next container — see
+A selected alternate inside a writable project mount, including a writable join, also gets a
+read-only bind unless a mask already hides it. A read-only join needs no extra bind. Selecting a
+file outside all project mounts adds no mount for it.
+
+If `.makeslop.yaml` is absent, the agent can **create** it in the writable project root. Makeslop
+loads it on the next launch without `-c`. That includes `environments.host` entries, which copy
+host secrets (for example `AWS_SECRET_ACCESS_KEY` or `GITHUB_TOKEN`) into the next container — see
 [Host environment passthrough](#host-environment-passthrough). Keep a `.makeslop.yaml` in every
 project (`makeslop init` creates one, which turns the read-only bind on), and review any new or
 changed `.makeslop.yaml` after a session (`git status` / `git diff`) before running again.
@@ -277,12 +278,12 @@ time you run git there. Review `.git/config` after a session if this matters to 
 
 ## Joined projects
 
-The main project's `.makeslop.yaml` can mount other projects through its `join:` list, even
-without a `-j` flag. Joins are writable by default, so review configured paths before launching
-an unfamiliar project and use `:ro` when the container does not need to modify the joined files.
-Only the main project's list is followed; joins are not recursive.
+The selected main project config can mount other projects through its `join:` list, even without a
+`-j` flag. Joins are writable by default, so review configured paths before launching an unfamiliar
+project and use `:ro` when the container does not need to modify the joined files. Only the main
+project's list is followed; joins are not recursive.
 
-A join uses only its own `.makeslop.yaml` `exclude:` rules. Scan failures abort the run;
+A join uses only its own `.makeslop.yaml` `exclude:` rules, even with `-c`. Scan failures abort the run;
 symlink matches warn without being masked, and skipped directories remain unscanned. A join
 without `exclude.scan` has no pattern masking, even if the current project has it. Config and
 symlink warnings are visible under `--quiet`.
@@ -296,8 +297,8 @@ required again when loaded, so deleting it after validation cannot silently disa
 A writable join protects its config with a read-only bind and masks `.git/hooks` when `.git` is a
 directory. It shares the main project's `.git/config` and worktree hook risks. Use `:ro` when
 edits are unnecessary: the root bind prevents changes, so no config or hooks overlay is needed.
-The join's `cache:`, `environments:`, and network settings cannot change the container, and the
-[home guard](#home-directory-guard) applies to every join.
+The join's `image:`, `cache:`, `environments:`, and network settings cannot change the container,
+and the [home guard](#home-directory-guard) applies to every join.
 
 ---
 
@@ -335,23 +336,20 @@ located inside it. It does not delete shared storage or external static sources.
 
 ## Host environment passthrough
 
-`environments.host` in `.makeslop.yaml` deliberately copies host environment values into the
-agent's container (see
+`environments.host` in the selected project config deliberately copies host environment values
+into the agent's container (see
 [reference.md — Environment variables](reference.md#environment-variables-environments-block-in-makeslopyaml)).
 Anything listed there — tokens such as `GITHUB_TOKEN` included — is readable by the agent and by
 any code it runs. List only what the agent should have; everything else in the host environment
 stays out of the container.
 
-`.makeslop.yaml` is committed with the project, so you may not be the one who wrote its `host:`
-list. A cloned repository, or a pulled commit, can list any host variable (for example
+A project config from a cloned repository or a pulled commit can list any host variable (for example
 `AWS_SECRET_ACCESS_KEY` or `GITHUB_TOKEN`) and `makeslop run` will copy it into a container that
-has network access. makeslop does not warn about this. Before running in a repository you did not
-write, read its `.makeslop.yaml`, and review changes to `environments.host` as carefully as
-changes to `exclude` and the scan patterns.
+has network access. makeslop does not warn about this. Before using an unfamiliar config, read it
+and review changes to `environments.host` as carefully as changes to `exclude` and the scan patterns.
 
-The agent itself can also write the list: in a project with no `.makeslop.yaml`, the file is not
-mounted read-only, so the agent can create one and its `host:` entries take effect on the next
-run (see [Config file read-only bind](#config-file-read-only-bind)).
+If `.makeslop.yaml` is absent, the agent can create it and its `host:` entries take effect on the
+next launch without `-c` (see [Config file read-only bind](#config-file-read-only-bind)).
 
 `makeslop run --dry-run` prints resolved host values in full, so its output can contain secrets.
 Redact it before sharing.
@@ -386,8 +384,8 @@ Users pick up the change by rebuilding their image with `docker build`.
 ## Network egress
 
 By default the app container uses Docker's default bridge network with full internet access.
-makeslop has no built-in egress proxy or firewall. Two `.makeslop.yaml` keys change the network
-(full syntax, validation, and pre-flight hints in
+makeslop has no built-in egress proxy or firewall. Two keys in the selected project config change
+the network (full syntax, validation, and pre-flight hints in
 [reference.md — Container networking](reference.md#container-networking-network_mode--networks-in-makeslopyaml)):
 
 - `network_mode`: `bridge`, `host`, `none`, `container:<name|id>`, or a network name.
@@ -401,12 +399,12 @@ resulting `--network` flags:
 makeslop run --dry-run
 ```
 
-**Repository trust.** `.makeslop.yaml` is committed with the project. A cloned repository, or a
-pulled commit, can set `network_mode: host` (the agent gets the host's network stack, including
-services bound to `127.0.0.1`) or `network_mode: "container:<x>"` to join the network namespace of
-any container running on your daemon, and reach whatever that container can. makeslop does not
-warn about this. Before running in a repository you did not write, read its `network_mode` and
-`networks`, and review changes to them like changes to `environments.host`.
+**Repository trust.** A project config from a cloned repository or a pulled commit can set
+`network_mode: host` (the agent gets the host's network stack, including services bound to
+`127.0.0.1`) or `network_mode: "container:<x>"` to join the network namespace of any container
+running on your daemon, and reach whatever that container can. makeslop does not warn about this.
+Before using an unfamiliar config, read its `network_mode` and `networks` and review changes to
+them like changes to `environments.host`.
 
 ### Egress through a sidecar (`container:proxy`)
 
