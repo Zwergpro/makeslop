@@ -27,7 +27,7 @@ type bgCLIProbe struct {
 	calls                         []string
 	rows                          []docker.BGContainer
 	listErr                       error
-	argv                          []string
+	execOptions                   docker.ExecOptions
 	uuid                          string
 	ttyErr, errorRun, errorAttach error
 	beforeAttach                  func(string)
@@ -82,10 +82,11 @@ func (p *bgCLIProbe) AttachBG(_ context.Context, id string) error {
 	return p.errorAttach
 }
 
-func (p *bgCLIProbe) ExecBG(_ context.Context, id string, argv []string) error {
+func (p *bgCLIProbe) ExecBG(_ context.Context, id string, opts docker.ExecOptions) error {
 	p.calls = append(p.calls, "exec")
 	p.uuid = id
-	p.argv = slices.Clone(argv)
+	opts.Argv = slices.Clone(opts.Argv)
+	p.execOptions = opts
 
 	return &docker.ExitError{Code: 23}
 }
@@ -456,34 +457,6 @@ func TestBGCommands(t *testing.T) {
 			}
 		}
 
-		for _, tt := range []struct{ args, want []string }{
-			{[]string{"--", "prog", "two words", "-n"}, []string{"prog", "two words", "-n"}},
-			{[]string{"prog", "--", "-n"}, []string{"prog", "--", "-n"}},
-			{[]string{"prog", "--"}, []string{"prog", "--"}},
-			{[]string{"-n"}, []string{"-n"}},
-		} {
-			var out, stderr bytes.Buffer
-			cmd := append([]string{"bg", "exec", bgTestUUID}, tt.args...)
-			code := runWithExitCodeAndDeps(base, &out, &stderr, deps, cmd)
-			if code != 23 || p.uuid != bgTestUUID || !slices.Equal(p.argv, tt.want) {
-				t.Fatalf("exec %v: code %d target %q argv %v stderr %q", tt.args, code, p.uuid, p.argv, stderr.String())
-			}
-		}
-
-		var out, stderr bytes.Buffer
-		args := []string{"bg", "exec", "backend", "--", "prog", "--name", "value"}
-		code := runWithExitCodeAndDeps(base, &out, &stderr, deps, args)
-		if code != 23 || p.uuid != "backend" || !slices.Equal(p.argv, []string{"prog", "--name", "value"}) {
-			t.Fatal(code, p.uuid, p.argv)
-		}
-
-		for _, target := range []string{bgTestUUID, "backend"} {
-			_, _, err := runCmdWithDeps(t, base, deps, "bg", "exec", "--", target)
-			if err == nil || !strings.Contains(err.Error(), "UUID or name must precede '--'") {
-				t.Fatalf("exec delimiter before %q: %v", target, err)
-			}
-		}
-
 		bad := dockerDeps{api: dockerNewErrStub{errors.New("docker config failed")}}
 
 		if _, _, err := runCmdWithDeps(t, base, bad, "version"); err != nil {
@@ -492,6 +465,61 @@ func TestBGCommands(t *testing.T) {
 
 		if _, _, err := runCmdWithDeps(t, base, bad, "bg", "ls"); err == nil {
 			t.Fatal("missing daemon error")
+		}
+	})
+}
+
+func TestBGExecCommand(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(t.TempDir())
+	writeFile(t, filepath.Join(base, config.SettingsFile), "not-json")
+
+	for _, tt := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "missing command", args: []string{"backend"}, want: "command is required"},
+		{name: "separator without command", args: []string{"backend", "--"}, want: "command is required"},
+		{name: "separator before alias", args: []string{"--", "backend", "prog"}, want: "UUID or name must precede '--'"},
+		{name: "separator before UUID", args: []string{"--", bgTestUUID}, want: "UUID or name must precede '--'"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false)}
+			args := append([]string{"bg", "exec"}, tt.args...)
+			_, _, err := runCmdWithDeps(t, base, dockerDeps{api: p}, args...)
+			if err == nil || !strings.Contains(err.Error(), tt.want) || len(p.calls) != 0 {
+				t.Fatalf("exec %v: error %v, calls %v; want %q and no Docker calls", tt.args, err, p.calls, tt.want)
+			}
+		})
+	}
+
+	for _, tt := range []struct{ args, want []string }{
+		{[]string{"backend", "--", "prog", "-T", "--"}, []string{"prog", "-T", "--"}},
+		{[]string{bgTestUUID, "--", "prog", "two words", "-n"}, []string{"prog", "two words", "-n"}},
+		{[]string{bgTestUUID, "prog", "--", "-n"}, []string{"prog", "--", "-n"}},
+		{[]string{bgTestUUID, "prog", "--"}, []string{"prog", "--"}},
+		{[]string{bgTestUUID, "--", "--"}, []string{"--"}},
+		{[]string{bgTestUUID, "-n"}, []string{"-n"}},
+	} {
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false)}
+		var out, stderr bytes.Buffer
+		args := append([]string{"bg", "exec"}, tt.args...)
+		code := runWithExitCodeAndDeps(base, &out, &stderr, dockerDeps{api: p}, args)
+		opts := p.execOptions
+		calledTarget := p.uuid == tt.args[0] && slices.Equal(p.calls, []string{"exec"})
+		defaults := opts.Interactive && opts.TTY && !opts.Detach && opts.Env == nil && opts.Workdir == ""
+		if code != 23 || !calledTarget || !slices.Equal(opts.Argv, tt.want) || !defaults {
+			t.Errorf("exec %v: code %d, target %q, options %+v, calls %v, stderr %q", tt.args, code, p.uuid, opts, p.calls, &stderr)
+		}
+	}
+
+	t.Run("help", func(t *testing.T) {
+		p := &bgCLIProbe{fakeDocker: newFakeDocker(0, false)}
+		out, _, err := runCmdWithDeps(t, base, dockerDeps{api: p}, "bg", "exec", "--help")
+		const want = "makeslop bg exec [OPTIONS] <uuid|name> COMMAND [ARG...]"
+		if err != nil || !strings.Contains(out, "\n  "+want+"\n") || len(p.calls) != 0 {
+			t.Fatalf("help: stdout %q, error %v, calls %v; want %q and no Docker calls", out, err, p.calls, want)
 		}
 	})
 }

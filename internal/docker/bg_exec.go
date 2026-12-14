@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,16 @@ import (
 	moby "github.com/moby/moby/client"
 	"golang.org/x/term"
 )
+
+// ExecOptions describes an independent command in a background container.
+type ExecOptions struct {
+	Argv        []string
+	Interactive bool
+	TTY         bool
+	Detach      bool
+	Env         []string
+	Workdir     string
+}
 
 // CheckTTY verifies that both sides of an interactive attachment are terminals.
 func (d *Docker) CheckTTY() error {
@@ -24,8 +35,13 @@ func (d *Docker) CheckTTY() error {
 
 // AttachBG connects to the named zmx terminal in an already-running container.
 // Zmx may initialize the named terminal if it is missing.
-func (d *Docker) AttachBG(ctx context.Context, uuid string) error {
-	return d.execBG(ctx, uuid, nil, true)
+func (d *Docker) AttachBG(ctx context.Context, target string) error {
+	c, err := d.lookupBGTerminal(ctx, target)
+	if err != nil {
+		return err
+	}
+
+	return d.attachBGContainer(ctx, c, target)
 }
 
 // AttachResolvedBG connects to the zmx terminal without resolving the original target again.
@@ -39,28 +55,48 @@ func (d *Docker) AttachResolvedBG(ctx context.Context, c BGContainer) error {
 		return err
 	}
 
-	return d.execBGContainer(ctx, c, c.UUID, nil, true)
+	return d.attachBGContainer(ctx, c, c.UUID)
 }
 
-// ExecBG runs an independent interactive process, defaulting to the configured shell.
-func (d *Docker) ExecBG(ctx context.Context, uuid string, argv []string) error {
-	return d.execBG(ctx, uuid, argv, false)
-}
-
-func (d *Docker) execBG(ctx context.Context, uuid string, argv []string, attach bool) error {
-	if err := d.CheckTTY(); err != nil {
-		return err
+// ExecBG runs an explicit command on an independent interactive terminal.
+func (d *Docker) ExecBG(ctx context.Context, target string, opts ExecOptions) error {
+	if len(opts.Argv) == 0 {
+		return errors.New("command is required")
 	}
 
-	c, err := d.lookupBG(ctx, uuid)
+	c, err := d.lookupBGTerminal(ctx, target)
 	if err != nil {
 		return err
 	}
 
-	return d.execBGContainer(ctx, c, uuid, argv, attach)
+	if err := checkBGTerminalState(c, target); err != nil {
+		return err
+	}
+
+	return d.runExecTTY(ctx, c, opts.Argv, nil)
 }
 
-func (d *Docker) execBGContainer(ctx context.Context, c BGContainer, target string, argv []string, attach bool) error {
+func (d *Docker) lookupBGTerminal(ctx context.Context, target string) (BGContainer, error) {
+	if err := d.CheckTTY(); err != nil {
+		return BGContainer{}, err
+	}
+
+	return d.lookupBG(ctx, target)
+}
+
+func (d *Docker) attachBGContainer(ctx context.Context, c BGContainer, target string) error {
+	if err := checkBGTerminalState(c, target); err != nil {
+		return err
+	}
+
+	if c.Shell == "" {
+		return fmt.Errorf("background container %s has no configured shell metadata", target)
+	}
+
+	return d.runExecTTY(ctx, c, []string{"zmx", "attach", bgSession, c.Shell}, bgZMXEnv)
+}
+
+func checkBGTerminalState(c BGContainer, target string) error {
 	if c.stopped {
 		return fmt.Errorf("session stopped; use 'makeslop bg start %s'", target)
 	}
@@ -69,22 +105,7 @@ func (d *Docker) execBGContainer(ctx context.Context, c BGContainer, target stri
 		return bgStateError(c)
 	}
 
-	var env []string
-
-	if attach || len(argv) == 0 {
-		if c.Shell == "" {
-			return fmt.Errorf("background container %s has no configured shell metadata", target)
-		}
-
-		argv = []string{c.Shell}
-	}
-
-	if attach {
-		argv = []string{"zmx", "attach", bgSession, c.Shell}
-		env = bgZMXEnv
-	}
-
-	return d.runExecTTY(ctx, c, argv, env)
+	return nil
 }
 
 func (d *Docker) runExecTTY(ctx context.Context, c BGContainer, argv, env []string) error {

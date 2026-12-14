@@ -139,9 +139,10 @@ func bgTargetCmd(verb, help string, action func(context.Context, string) error) 
 
 func newBGExecCmd(deps dockerDeps) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "exec <uuid|name> [--] [command [args...]]",
-		Short: "Run a separate interactive process in a background container",
-		Args:  cobra.MinimumNArgs(1),
+		Use:                   "exec [OPTIONS] <uuid|name> COMMAND [ARG...]",
+		Short:                 "Run a separate interactive process in a background container",
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.ArgsLenAtDash() == 0 {
 				return errors.New("background UUID or name must precede '--'")
@@ -152,7 +153,15 @@ func newBGExecCmd(deps dockerDeps) *cobra.Command {
 				argv = argv[1:]
 			}
 
-			return bgTTYError(deps.api.ExecBG(cmd.Context(), args[0], argv))
+			if len(argv) == 0 {
+				return errors.New("command is required")
+			}
+
+			return bgTTYError(deps.api.ExecBG(cmd.Context(), args[0], docker.ExecOptions{
+				Argv:        argv,
+				Interactive: true,
+				TTY:         true,
+			}))
 		},
 	}
 

@@ -84,17 +84,18 @@ func (c bgHalfCloseConn) CloseWrite() error {
 	return nil
 }
 
-func TestBGExec(t *testing.T) {
+func TestBGExecCommand(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		attach, tty bool
-		state       container.ContainerState
-		argv, want  []string
-		code        int
-		createErr   error
+		name, target           string
+		attach, tty, omitShell bool
+		state                  container.ContainerState
+		argv, want             []string
+		code                   int
+		createErr              error
+		wantErr                string
 	}{
-		{name: "no TTY", state: "running"},
-		{name: "stopped", tty: true, state: "exited", attach: true},
+		{name: "no TTY", state: "running", argv: []string{"prog"}},
+		{name: "attach to stopped session", tty: true, state: "exited", attach: true, wantErr: "bg start " + testBGUUID},
 		{
 			name:   "new or existing session",
 			tty:    true,
@@ -102,14 +103,28 @@ func TestBGExec(t *testing.T) {
 			attach: true,
 			want:   []string{"zmx", "attach", "agent", "/bin/zsh"},
 		},
-		{name: "independent shell", tty: true, state: "running", want: []string{"/bin/zsh"}},
 		{
-			name:  "independent argv and exit",
-			tty:   true,
-			state: "running",
-			argv:  []string{"cmd", "two words", "--", "-n"},
-			want:  []string{"cmd", "two words", "--", "-n"},
-			code:  23,
+			name: "attach still requires shell metadata", tty: true, state: "running", attach: true,
+			omitShell: true, wantErr: "has no configured shell metadata",
+		},
+		{name: "missing command", tty: true, state: "running", wantErr: "command is required"},
+		{
+			name: "exec in stopped session", target: "backend", tty: true, state: "exited",
+			argv: []string{"prog"}, wantErr: "bg start backend",
+		},
+		{
+			name: "exec in paused session", tty: true, state: "paused",
+			argv: []string{"prog"}, wantErr: `state "paused"`,
+		},
+		{
+			name:      "independent argv and exit without shell metadata",
+			target:    "backend",
+			tty:       true,
+			state:     "running",
+			omitShell: true,
+			argv:      []string{"prog", "-T", "--"},
+			want:      []string{"prog", "-T", "--"},
+			code:      23,
 		},
 		{
 			name:      "container stops during attach",
@@ -131,6 +146,17 @@ func TestBGExec(t *testing.T) {
 				status:           tt.code,
 				createErr:        tt.createErr,
 			}
+			target := tt.target
+			if target == "" {
+				target = testBGUUID
+			} else {
+				f.items = []container.Summary{bgNamedSummary(testBGUUID, "daemon-id", target)}
+				f.result.Container.Config.Labels[bgNameLabel] = target
+			}
+			if tt.omitShell {
+				delete(f.result.Container.Config.Labels, bgShellLabel)
+			}
+
 			var out bytes.Buffer
 			d, err := New(
 				WithClient(f),
@@ -158,12 +184,14 @@ func TestBGExec(t *testing.T) {
 						_, _ = io.WriteString(b, "tail")
 					}
 				}()
+			} else {
+				_ = b.Close()
 			}
 
 			if tt.attach {
-				err = d.AttachBG(ctx, testBGUUID)
+				err = d.AttachBG(ctx, target)
 			} else {
-				err = d.ExecBG(ctx, testBGUUID, tt.argv)
+				err = d.ExecBG(ctx, target, ExecOptions{Argv: tt.argv, Interactive: true, TTY: true})
 			}
 
 			switch {
@@ -173,9 +201,9 @@ func TestBGExec(t *testing.T) {
 				}
 
 				return
-			case tt.state == "exited":
-				if err == nil || !strings.Contains(err.Error(), "bg start") || f.execID != "" {
-					t.Fatalf("stopped: %v", err)
+			case tt.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || f.execID != "" {
+					t.Fatalf("error %v, exec container %q; want %q and no exec", err, f.execID, tt.wantErr)
 				}
 
 				return
@@ -198,7 +226,7 @@ func TestBGExec(t *testing.T) {
 			}
 
 			correctTarget := f.execID == "daemon-id" && f.opts.WorkingDir == "/workspace/demo" && f.opts.User == "1000"
-			if !correctTarget || !f.opts.TTY || !slices.Equal(f.opts.Cmd, tt.want) {
+			if !correctTarget || !f.opts.TTY || !f.opts.AttachStdin || !slices.Equal(f.opts.Cmd, tt.want) {
 				t.Fatalf("exec %q %+v", f.execID, f.opts)
 			}
 
