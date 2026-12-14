@@ -3,6 +3,7 @@ package cache
 import (
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -347,6 +348,56 @@ func TestResolveCache_ProtectedDestinations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlternateConfigCache(t *testing.T) {
+	const profile = "profiles/dev.yaml"
+
+	paths, layout := cacheFixture(t)
+	layout.Main.AlternateConfig = profile
+	source := filepath.Join(layout.Main.HostRoot, "source")
+	writeFile(t, source, "x")
+
+	cases := []struct {
+		name, target string
+		wantConflict bool
+	}{
+		{name: "selected file", target: profile, wantConflict: true},
+		{name: "ancestor", target: "profiles", wantConflict: true},
+		{name: "descendant", target: profile + "/child", wantConflict: true},
+		{name: "sibling", target: "profiles/dev.yaml.bak"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := projectconfig.CacheMounts{
+				Static: []projectconfig.CacheBind{{Host: source, Container: tc.target, ReadOnly: true}},
+			}
+			_, err := Resolve(cfg, paths, layout, nil)
+			if tc.wantConflict {
+				want := `overlaps protected or excluded path "` + layout.Main.ContainerRoot + "/" + profile + `"`
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("Resolve() error = %v, want %s", err, want)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Resolve() rejected %q: %v", tc.target, err)
+			}
+		})
+	}
+
+	t.Run("join policy", func(t *testing.T) {
+		layout.Joins = []docker.Project{{ProjectRoot: testRoot("joined", t.TempDir()), AlternateConfig: profile}}
+
+		// Check file policy directly because root validation rejects every cache inside a join.
+		rules := cacheTargetRules{protected: cacheProtectedPaths(layout, nil)}
+		if err := rules.checkProtectedPaths("/workspace/joined/"+profile, "join profile"); err == nil {
+			t.Fatal("joined profile missing from protected paths")
+		}
+	})
 }
 
 func TestResolveCache_OverlappingDestinations(t *testing.T) {

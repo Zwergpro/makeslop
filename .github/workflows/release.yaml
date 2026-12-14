@@ -2,8 +2,8 @@ name: release
 
 # Pushing a v* tag releases. If cmd/makeslop/main.go does not already carry the
 # tag's version, the workflow commits the bump on top of the tagged commit,
-# pushes it to main and moves the tag onto that commit, so `go install …@vX.Y.Z`
-# reports the right version. Then it publishes packages from the moved tag.
+# pushes it to the unique branch at that commit and moves the tag to the bump.
+# This keeps `go install …@vX.Y.Z` and the published packages in sync.
 on:
   push:
     tags:
@@ -38,11 +38,19 @@ jobs:
           fi
           go build -o /dev/null ./cmd/makeslop
 
+          # A tag push doesn't identify a branch. Ignore origin/HEAD and require one matching tip.
+          mapfile -t branches < <(git for-each-ref --points-at HEAD \
+            --format='%(refname:strip=3)' refs/remotes/origin/ | grep -vx HEAD)
+          if (( ${#branches[@]} != 1 )); then
+            echo "Expected one branch at $TAG, found ${#branches[@]}" >&2
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "Release $TAG"
-          # Fast-forward only: fails if main has moved past the tagged commit.
-          git push origin HEAD:main
+          # Fast-forward only: fail if the branch has advanced since checkout.
+          git push origin "HEAD:refs/heads/${branches[0]}"
           git tag -fa "$TAG" -m "Release $TAG"
           git push -f origin "refs/tags/$TAG"
 

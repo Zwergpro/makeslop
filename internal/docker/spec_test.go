@@ -1304,6 +1304,118 @@ func TestBuildForeground_ProtectProjectConfig_MountPresent(t *testing.T) {
 	}
 }
 
+func TestAlternateConfigMount(t *testing.T) {
+	const (
+		hostRoot      = "/host/app"
+		containerRoot = "/workspace/app"
+		profile       = "profiles/dev.yaml"
+	)
+
+	profileBind := Mount{
+		Type:      MountBind,
+		Host:      hostRoot + "/" + profile,
+		Container: containerRoot + "/" + profile,
+		ReadOnly:  true,
+	}
+
+	cases := []struct {
+		name   string
+		policy Project
+		want   []Mount
+	}{
+		{
+			name:   "selected profile",
+			policy: Project{AlternateConfig: profile},
+			want:   []Mount{profileBind},
+		},
+		{
+			name: "empty profile",
+		},
+		{
+			name:   "default is not duplicated",
+			policy: Project{AlternateConfig: ".makeslop.yaml"},
+		},
+		{
+			name:   "masked file",
+			policy: Project{AlternateConfig: profile, MaskedFiles: []string{profileBind.Host}},
+			want:   []Mount{{Type: MountBind, Host: "/dev/null", Container: profileBind.Container}},
+		},
+		{
+			name:   "masked parent",
+			policy: Project{AlternateConfig: profile, MaskedDirs: []string{hostRoot + "/profiles"}},
+			want:   []Mount{{Type: MountTmpfs, Container: containerRoot + "/profiles"}},
+		},
+		{
+			name:   "masked hooks",
+			policy: Project{AlternateConfig: ".git/hooks/dev.yaml", MaskGitHooks: true},
+			want:   []Mount{{Type: MountTmpfs, Container: containerRoot + "/.git/hooks"}},
+		},
+		{
+			name:   "masked directory with a distinct path segment",
+			policy: Project{AlternateConfig: profile, MaskedDirs: []string{hostRoot + "/profile"}},
+			want:   []Mount{profileBind, {Type: MountTmpfs, Container: containerRoot + "/profile"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			main := tc.policy
+			main.ProjectRoot = ProjectRoot{HostRoot: hostRoot, ContainerRoot: containerRoot}
+			main.ProtectConfig = true
+			o := BuildInputs{Layout: Layout{Main: main}}
+
+			want := []Mount{
+				{Type: MountBind, Host: hostRoot, Container: containerRoot},
+				{
+					Type:      MountBind,
+					Host:      hostRoot + "/.makeslop.yaml",
+					Container: containerRoot + "/.makeslop.yaml",
+					ReadOnly:  true,
+				},
+			}
+			want = append(want, tc.want...)
+
+			if got := testForegroundCreate(o).Mounts; !slices.Equal(got, want) {
+				t.Errorf("mounts = %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "writable join"},
+		{name: "read-only join", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			join := Project{
+				ProjectRoot:     ProjectRoot{HostRoot: "/host/lib", ContainerRoot: "/workspace/lib"},
+				ReadOnly:        tc.readOnly,
+				AlternateConfig: profile,
+			}
+			spec := testForegroundCreate(joinOptions(join))
+
+			want := []Mount{
+				{Type: MountBind, Host: join.HostRoot, Container: join.ContainerRoot, ReadOnly: tc.readOnly},
+			}
+
+			if !tc.readOnly {
+				want = append(want, Mount{
+					Type:      MountBind,
+					Host:      join.HostRoot + "/" + profile,
+					Container: join.ContainerRoot + "/" + profile,
+					ReadOnly:  true,
+				})
+			}
+
+			if got := spec.Mounts[mainMountCount:]; !slices.Equal(got, want) {
+				t.Errorf("join mounts = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
 // ProtectProjectConfig=true with .makeslop.yaml in MaskedFiles (e.g. a broad
 // scan pattern like "*.yaml"): the /dev/null mask for the config file must be
 // dropped — docker applies mounts last-write-wins, so a mask emitted after the
