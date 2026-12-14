@@ -49,16 +49,22 @@ func validateCacheTargets(
 
 func cacheProtectedPaths(layout docker.Layout, excludes []string) []string {
 	protected := []string{"/tmp", "/proc", "/sys", "/dev"}
-	addPolicy := func(root string) {
+
+	addPolicy := func(p docker.Project) {
+		root := p.ContainerRoot
 		protected = append(protected, path.Join(root, projectconfig.Filename), path.Join(root, ".git/hooks"))
+
+		if p.AlternateConfig != "" && p.AlternateConfig != projectconfig.Filename {
+			protected = append(protected, path.Join(root, filepath.ToSlash(p.AlternateConfig)))
+		}
 	}
-	mainRoot := layout.Main.ContainerRoot
-	addPolicy(mainRoot)
+	addPolicy(layout.Main)
 
 	for _, join := range layout.Joins {
-		addPolicy(join.ContainerRoot)
+		addPolicy(join)
 	}
 
+	mainRoot := layout.Main.ContainerRoot
 	for _, exclude := range excludes {
 		protected = append(protected, path.Join(mainRoot, filepath.ToSlash(exclude)))
 	}
