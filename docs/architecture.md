@@ -12,7 +12,7 @@ The CLI lives in `internal/cli`. It loads settings and project configuration, ch
 
 ### Mount order
 
-`BuildInputs.Layout.Main` is the writable main project; joins follow in flag order. The CLI resolves each host and container root once and passes the same `docker.Layout` to cache validation and spec construction. Both reject relative host roots and require clean, absolute container paths. Mounts are added in this order:
+`BuildInputs.Layout.Main` is the writable main project. Joins from `.makeslop.yaml` follow in list order, then CLI joins in flag order. The CLI resolves each host and container root once and passes the same `docker.Layout` to cache validation and spec construction. Both reject relative host roots and require clean, absolute container paths. Mounts are added in this order:
 
 1. Main-project root.
 2. Main-project policy mounts: a read-only `.makeslop.yaml` bind and a `.git/hooks` tmpfs when applicable.
