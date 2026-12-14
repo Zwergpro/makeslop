@@ -32,7 +32,7 @@ type backgroundRunner interface {
 	ListBG(context.Context) ([]docker.BGContainer, error)
 	AttachBG(context.Context, string) error
 	AttachResolvedBG(context.Context, docker.BGContainer) error
-	ExecBG(context.Context, string, []string) error
+	ExecBG(context.Context, string, docker.ExecOptions) error
 	SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.Writer) error
 	ResolveBG(context.Context, string) (docker.BGContainer, error)
 	StartBG(context.Context, docker.BGContainer) error
@@ -138,7 +138,7 @@ func (s dockerNewErrStub) AttachBG(context.Context, string) error { return s.err
 
 func (s dockerNewErrStub) AttachResolvedBG(context.Context, docker.BGContainer) error { return s.err }
 
-func (s dockerNewErrStub) ExecBG(context.Context, string, []string) error { return s.err }
+func (s dockerNewErrStub) ExecBG(context.Context, string, docker.ExecOptions) error { return s.err }
 
 func (s dockerNewErrStub) SSHProxyBG(context.Context, string, io.Reader, io.Writer, io.Writer) error {
 	return s.err

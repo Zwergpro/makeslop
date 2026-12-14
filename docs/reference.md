@@ -101,7 +101,7 @@ same input and output.
 | `bg run [--name <alias>] [--attach]` | Create a new container, optionally with an alias, and wait for the zmx terminal to be ready. By default stdout is exactly the UUID and a newline. `--attach` connects immediately and prints the UUID to stderr before terminal output, even with `--quiet`. |
 | `bg ls [options]` | List running background containers on the selected daemon, newest first. |
 | `bg attach <uuid\|name>` | Connect to the zmx session. If it is missing while the container is still running, zmx can open a fresh configured shell instead. This does not start a stopped container. |
-| `bg exec <uuid\|name> [--] [command [args...]]` | Open an independent interactive process, defaulting to the configured shell. It does not reattach to zmx; exiting it leaves the persistent session running. Returns the command's exit status. |
+| `bg exec [OPTIONS] <uuid\|name> [--] COMMAND [ARG...]` | Run an independent command in a running container, without reattaching to zmx. Foreground execution returns the command's exit status. |
 | `bg ssh-proxy <ms-target>` | OpenSSH `ProxyCommand` for a running background container. No Docker TTY; stdout carries only SSH bytes and diagnostics go to stderr. Preserves the server process's exit status. |
 | `bg stop [options] <uuid\|name>...` | Stop containers and end their processes. Still visible with `bg ls -a`. Already stopped is a no-op. |
 | `bg start [options] <uuid\|name>...` | Start stopped containers and open fresh shells. If already running with a ready session, leave it alone. If running without a ready session, use `restart`. |
@@ -199,9 +199,24 @@ that still hold aliases. Removing the container frees the alias.
 Management commands work outside the project. Targets must match an exact alias or a full UUID;
 there are no partial matches or implicit project aliases. Docker names and IDs aren't used as
 targets. An ambiguous alias is rejected; use the full UUID from `bg ls -a` to select the container.
-`attach`, `exec`, real `run --attach`, `start --attach`, and `restart --attach` require a TTY.
-For `bg exec`, place makeslop flags before the UUID or name;
-arguments after the target, with an optional `--` separator, are passed to the command.
+`attach`, real `run --attach`, `start --attach`, and `restart --attach` require a TTY.
+
+`bg exec` requires a command. Place makeslop flags before the UUID or name. After the target,
+`bg exec` consumes one optional `--` separator, then passes the command and its arguments through
+unchanged. Foreground execution requires a local TTY on stdin and stdout unless you disable the
+TTY with `-T` (or `--tty=false`). Detached execution (`-d`) does not require a local terminal.
+
+| Flag | Behavior |
+|---|---|
+| `-i`, `--interactive` | Keep stdin open by default. Use `--interactive=false` to disable stdin. |
+| `-t`, `--tty` | Allocate a pseudo-TTY (the default). Can be combined with `-i` as `-it`. |
+| `-T`, `--no-tty` | Disable pseudo-TTY allocation, keeping stdout and stderr separate and allowing piped stdin. Cannot be combined with an explicit `--tty` when both flags are true. |
+| `-d`, `--detach` | Start the command without connecting local streams or waiting for the exit status. |
+| `-e`, `--env KEY=VALUE` | Set an environment variable for this process only. Repeat for multiple variables. |
+| `-w`, `--workdir PATH` | Override the container's working directory for this process only. |
+
+`bg exec` always uses the container's sandbox user. It does not support user, privileged,
+or replica index overrides.
 
 `bg ssh-proxy` accepts `ms-<alias>` or `ms-<full-uuid>`. It strips exactly one `ms-` prefix:
 `ms-ms-backend` targets alias `ms-backend`, not `backend`. Missing or ambiguous targets fail
@@ -870,7 +885,7 @@ A custom image must satisfy the assumptions makeslop and the bind mounts rely on
 - **Background sessions:** install [zmx](https://zmx.sh/getting-started) on `PATH` inside the
   image. Its `attach` and `get` commands must be available (`zmx get agent` checks readiness without creating a session). Use an entrypoint that runs
   the supplied command. `bg run` passes the global `shell` setting to zmx as a single executable
-  path; the same setting is the default command for `bg exec`. makeslop reserves `ZMX_DIR`
+  path. makeslop reserves `ZMX_DIR`
   (set to `/tmp/makeslop-zmx`), `ZMX_DIR_MODE`, `ZMX_SESSION`, and `ZMX_SESSION_PREFIX` for its
   container-private zmx setup. The full Docker/zmx smoke test is opt-in and does not run in CI.
 - **SSH for background sessions (optional):** install `sshd` on the image PATH seen by Docker
