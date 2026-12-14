@@ -56,6 +56,7 @@ cache:
   # static: ["./tools:/opt/tools:ro"]
   # Relative container paths resolve from the main project's container root.
   # static: ["~/.makeslop/settings.json:./settings.json:ro"]
+# join: ["../lib:ro", "../util"]
 # Container networking (compose names; makeslop attaches, never creates):
 # network_mode: "container:proxy"   # bridge | host | none | container:<name> | <network>
 # networks: [myapp_default]         # alternative to network_mode; not both
@@ -114,6 +115,7 @@ type yamlSchema struct {
 	// Decoded as a raw yaml.Node so compose's mapping form gets a targeted
 	// error instead of a yaml type error (see decodeNetworks).
 	Networks yaml.Node `yaml:"networks"`
+	Join     []string  `yaml:"join"`
 }
 
 // Scaffold preserves existing regular configs. Symlinks are rejected because
@@ -164,6 +166,9 @@ type Config struct {
 	// Network holds network_mode / networks; zero Network{} (Docker default)
 	// when both are absent or empty.
 	Network Network
+
+	// Join holds raw join arguments in file order; callers resolve the paths.
+	Join []string
 }
 
 // defaultConfig is returned when .makeslop.yaml is absent or empty.
@@ -289,6 +294,7 @@ func load(root string, required bool) (Config, error) {
 		Cache:   cacheCfg,
 		Env:     env,
 		Network: netCfg,
+		Join:    schema.Join,
 	}, nil
 }
 
