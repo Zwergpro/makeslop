@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -198,16 +199,15 @@ func (d *Docker) streamBGExec(
 	stream *moby.HijackedResponse,
 	opts ExecOptions,
 ) error {
-	streamCtx, cancel := context.WithCancel(ctx)
-	stopClose := context.AfterFunc(ctx, stream.Close)
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	closeStream := sync.OnceFunc(stream.Close)
+	stopClose := context.AfterFunc(streamCtx, closeStream)
 	var joinInput, joinResize func()
 
 	defer func() {
-		cancel()
-
-		if stopClose() {
-			stream.Close()
-		}
+		cancel(nil)
+		stopClose()
+		closeStream()
 
 		if joinResize != nil {
 			joinResize()
@@ -220,7 +220,7 @@ func (d *Docker) streamBGExec(
 
 	if opts.Interactive {
 		var err error
-		joinInput, err = d.startBGExecInput(streamCtx, stream)
+		joinInput, err = d.startBGExecInput(streamCtx, cancel, stream)
 		if err != nil {
 			return fmt.Errorf("prepare background stdin: %w", err)
 		}
@@ -231,8 +231,16 @@ func (d *Docker) streamBGExec(
 	}
 
 	err := d.copyBGExecOutput(streamCtx, stream.Reader, opts)
+
+	// Freeze the cause before teardown. Closing idle stdin must not replace the child status.
+	cancel(nil)
+
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+
+	if cause := context.Cause(streamCtx); cause != context.Canceled {
+		return cause
 	}
 
 	if err != nil {
@@ -274,7 +282,11 @@ func (d *Docker) watchExecTTY(ctx context.Context, id string, fd int) func() {
 
 // startBGExecInput returns a join function for use after canceling ctx and closing the stream.
 // A blocking injected reader must support Close interrupting Read.
-func (d *Docker) startBGExecInput(ctx context.Context, stream *moby.HijackedResponse) (func(), error) {
+func (d *Docker) startBGExecInput(
+	ctx context.Context,
+	fail context.CancelCauseFunc,
+	stream *moby.HijackedResponse,
+) (func(), error) {
 	stdin := d.stdin
 	var cleanup func()
 	var closer io.Closer
@@ -295,10 +307,12 @@ func (d *Docker) startBGExecInput(ctx context.Context, stream *moby.HijackedResp
 
 	go func() {
 		defer close(done)
-		_, _ = io.Copy(stream.Conn, stdin)
 
-		// The child may still have output after it receives stdin EOF.
-		_ = stream.CloseWrite()
+		// Destination write errors do not override the child's exit status.
+		if _, err := io.Copy(stream.Conn, bgExecStdin{stdin, fail}); err == nil {
+			// The child may still have output after it receives stdin EOF.
+			_ = stream.CloseWrite()
+		}
 	}()
 
 	return func() {
@@ -312,6 +326,21 @@ func (d *Docker) startBGExecInput(ctx context.Context, stream *moby.HijackedResp
 			cleanup()
 		}
 	}, nil
+}
+
+type bgExecStdin struct {
+	reader io.Reader
+	fail   context.CancelCauseFunc
+}
+
+func (r bgExecStdin) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if err != nil && err != io.EOF {
+		// Report the source failure before any destination write can block or fail.
+		r.fail(fmt.Errorf("read background stdin: %w", err))
+	}
+
+	return n, err
 }
 
 func (d *Docker) copyBGExecOutput(ctx context.Context, src io.Reader, opts ExecOptions) error {

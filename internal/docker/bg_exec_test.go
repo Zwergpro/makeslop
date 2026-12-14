@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -581,6 +582,126 @@ func TestBGExecModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBGExecStdinFailure(t *testing.T) {
+	inputErr := errors.New("local stdin failed")
+
+	t.Run("returns while the peer remains open", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+
+		stdinEOF := make(chan struct{})
+		f := &bgExecClient{
+			bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, "running")},
+			connection:       bgHalfCloseConn{a, stdinEOF},
+		}
+		d, err := New(WithClient(f), WithStreams(io.NopCloser(iotest.ErrReader(inputErr)), io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = d.ExecBG(ctx, testBGUUID, ExecOptions{Argv: []string{"prog"}, Interactive: true})
+		if !errors.Is(err, inputErr) || err == inputErr || f.execInspects != 0 {
+			t.Fatalf("exec: %v, inspect calls %d; want wrapped stdin failure without inspection", err, f.execInspects)
+		}
+
+		select {
+		case <-stdinEOF:
+			t.Fatal("stdin failure was sent to the child as normal EOF")
+		default:
+		}
+	})
+
+	t.Run("is not masked by remote EOF and status zero", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+
+		// Simulate a child that closes its output with status 0 once the input side closes.
+		f := &bgExecClient{
+			bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, "running")},
+			connection:       bgExecEOFAfterCloseConn{a, b},
+		}
+		d, err := New(WithClient(f), WithStreams(io.NopCloser(iotest.ErrReader(inputErr)), io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = d.ExecBG(ctx, testBGUUID, ExecOptions{Argv: []string{"prog"}, Interactive: true})
+		if !errors.Is(err, inputErr) || err == inputErr || f.execInspects != 0 {
+			t.Fatalf("exec: %v, inspect calls %d; want wrapped stdin failure without inspection", err, f.execInspects)
+		}
+	})
+}
+
+func TestBGExecEarlyExitWithIdleStdin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	read, write := io.Pipe()
+	defer read.Close()
+	defer write.Close()
+
+	reading := make(chan struct{})
+	f := &bgExecClient{
+		bgIdentityClient: bgIdentityClient{result: bgInspection(testBGUUID, "running")},
+		connection:       a,
+		status:           17,
+	}
+	d, err := New(WithClient(f), WithStreams(bgExecNotifyInput{read, reading}, io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		select {
+		case <-reading:
+			_ = b.Close()
+		case <-ctx.Done():
+		}
+	}()
+
+	err = d.ExecBG(ctx, testBGUUID, ExecOptions{Argv: []string{"prog"}, Interactive: true})
+	var exit *ExitError
+	if !errors.As(err, &exit) || exit.Code != 17 || f.execInspects != 1 {
+		t.Fatalf("exec: %v, inspect calls %d; want exit 17 with one inspection", err, f.execInspects)
+	}
+}
+
+type bgExecEOFAfterCloseConn struct {
+	net.Conn
+	peer net.Conn
+}
+
+func (c bgExecEOFAfterCloseConn) Close() error {
+	return c.peer.Close()
+}
+
+func (c bgExecEOFAfterCloseConn) CloseWrite() error {
+	return c.peer.Close()
+}
+
+type bgExecNotifyInput struct {
+	*io.PipeReader
+	reading chan struct{}
+}
+
+func (r bgExecNotifyInput) Read(p []byte) (int, error) {
+	close(r.reading)
+
+	return r.PipeReader.Read(p)
 }
 
 type bgExecReadProbe struct {
