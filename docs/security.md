@@ -133,7 +133,7 @@ exclude:
 
 The scan results and the `exclude.files` entries are merged; if the same path is found by the scan
 and listed in `exclude.files`, only one overlay mount is emitted. A YAML parse error aborts the
-launch before docker is invoked.
+launch before a container starts.
 
 ### Path-style patterns rejected
 
