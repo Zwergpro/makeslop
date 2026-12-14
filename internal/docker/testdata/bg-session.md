@@ -35,7 +35,7 @@ makeslop bg run --attach -i "$image"  # store the UUID printed to stderr as `sec
 ```
 
 1. In the second session set a non-exported `marker=alive`. Detach, attach twice (including once from another working directory), and check both clients see the same `marker`. Close one host terminal; the other should continue to work.
-2. Use `makeslop bg exec "$second"`. Check the new shell cannot see `marker`; set a test file in the container's writable layer, not `/tmp`, the project, or a cache. Exit and confirm the persistent shell still has `marker`. Check `makeslop bg exec "$second" -- /bin/sh -c 'exit 23'` returns 23.
+2. Use `makeslop bg exec "$second" -- /bin/sh`. Check the new shell cannot see `marker`; set a test file in the container's writable layer, not `/tmp`, the project, or a cache. Exit and confirm the persistent shell still has `marker`. Check `makeslop bg exec "$second" -- /bin/sh -c 'exit 23'` returns 23.
 3. `bg start` on the running UUID must leave `marker` intact. After `bg stop`, `bg ls` must omit the stopped UUID, `bg ls -a` must include it, and `bg attach` must fail with a `bg start` hint. After `bg start` or `bg restart`, the variable must be gone and the test file must persist. `bg remove` must refuse a running container. Stop and remove both test UUIDs when done.
 4. Separately create an unlabelled stopped test container named `makeslop-<unused-uuid-v4>`. Verify its UUID does not appear even in `bg ls -a` and `bg remove <unused-uuid-v4>` leaves it alone. Remove it directly with Docker after the test.
 5. Attempt detached launch with a local image lacking zmx. It must fail and must not print a UUID to stdout or leave a managed background container behind.
