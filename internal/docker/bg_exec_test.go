@@ -435,8 +435,11 @@ func TestBGExecModes(t *testing.T) {
 		defer b.Close()
 
 		read, write := io.Pipe()
-		defer read.Close()
-		defer write.Close()
+		defer func() {
+			if err := errors.Join(write.Close(), read.Close()); err != nil {
+				t.Errorf("close stdin pipe: %v", err)
+			}
+		}()
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
@@ -651,8 +654,11 @@ func TestBGExecEarlyExitWithIdleStdin(t *testing.T) {
 	defer b.Close()
 
 	read, write := io.Pipe()
-	defer read.Close()
-	defer write.Close()
+	defer func() {
+		if err := errors.Join(write.Close(), read.Close()); err != nil {
+			t.Errorf("close stdin pipe: %v", err)
+		}
+	}()
 
 	reading := make(chan struct{})
 	f := &bgExecClient{

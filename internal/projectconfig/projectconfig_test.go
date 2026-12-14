@@ -181,7 +181,7 @@ func TestLoadFile(t *testing.T) {
 	})
 
 	t.Run("empty path", func(t *testing.T) {
-		checkError(t, "", "config path must not be empty")
+		_ = checkError(t, "", "config path must not be empty")
 	})
 
 	t.Run("missing", func(t *testing.T) {
@@ -192,11 +192,11 @@ func TestLoadFile(t *testing.T) {
 	})
 
 	t.Run("directory", func(t *testing.T) {
-		checkError(t, profiles, "regular file")
+		_ = checkError(t, profiles, "regular file")
 	})
 
 	t.Run("not a directory", func(t *testing.T) {
-		checkError(t, filepath.Join(writeProfile(t, ""), "nested.yaml"), "")
+		_ = checkError(t, filepath.Join(writeProfile(t, ""), "nested.yaml"), "")
 	})
 
 	t.Run("live symlink", func(t *testing.T) {
@@ -206,7 +206,7 @@ func TestLoadFile(t *testing.T) {
 			t.Fatalf("symlink: %v", err)
 		}
 
-		checkError(t, path, "symlink")
+		_ = checkError(t, path, "symlink")
 	})
 
 	t.Run("dangling symlink", func(t *testing.T) {
@@ -216,7 +216,7 @@ func TestLoadFile(t *testing.T) {
 			t.Fatalf("symlink: %v", err)
 		}
 
-		checkError(t, path, "symlink")
+		_ = checkError(t, path, "symlink")
 	})
 
 	cases := []struct {
@@ -234,7 +234,7 @@ func TestLoadFile(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			checkError(t, writeProfile(t, tc.content), tc.wantErr)
+			_ = checkError(t, writeProfile(t, tc.content), tc.wantErr)
 		})
 	}
 }
