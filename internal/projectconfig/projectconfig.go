@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/Zwergpro/makeslop/internal/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -98,6 +99,7 @@ type Network struct {
 // yamlSchema is the strict decode target. KnownFields(true) rejects any unknown
 // key.
 type yamlSchema struct {
+	Image   string `yaml:"image"`
 	Exclude struct {
 		Scan struct {
 			Patterns []string `yaml:"patterns"`
@@ -151,8 +153,10 @@ func Scaffold(root string) error {
 	return nil
 }
 
-// Config is the parsed, validated result of Load.
+// Config is the parsed, validated project configuration.
 type Config struct {
+	// Image is the normalized project image, or empty when unset.
+	Image string
 	// Excludes holds file/dir masks and scan patterns. Excludes.Warnings
 	// carries human-readable notices for symlinked entries (dropped with a
 	// warning); missing entries and non-symlink wrong-type drops stay silent.
@@ -179,34 +183,62 @@ func defaultConfig() Config {
 // Load parses the project config. It rejects symlinks because following one can
 // bypass masking or the read-only bind. root must be absolute and resolved.
 func Load(root string) (Config, error) {
-	return load(root, false)
+	return load(root, "", false)
 }
 
 // LoadExisting requires the config so removal after validation cannot disable masking.
 func LoadExisting(root string) (Config, error) {
-	return load(root, true)
+	return load(root, "", true)
 }
 
-func load(root string, required bool) (Config, error) {
-	path := filepath.Join(root, Filename)
+// LoadFile requires the selected regular file. It opens path as given and
+// resolves project-relative declarations against root, not the file's directory.
+// As with Load, root must be absolute and resolved.
+func LoadFile(root, path string) (Config, error) {
+	if path == "" {
+		return Config{}, errors.New("projectconfig: config path must not be empty")
+	}
+	return load(root, path, true)
+}
 
-	// Lstat before ReadFile to detect symlinks. ReadFile follows symlinks, which
-	// would silently succeed for a live symlink or give ENOENT for a dangling one
-	// (treating it as "no config" — the silent data-loss case this check closes).
-	linfo, lstErr := os.Lstat(path)
-	if lstErr != nil {
-		if errors.Is(lstErr, fs.ErrNotExist) && !required {
+// An empty path selects the default file and retains its diagnostics.
+func load(root, path string, required bool) (Config, error) {
+	isDefault := path == ""
+	displayPath := path
+	if isDefault {
+		path = filepath.Join(root, Filename)
+		displayPath = Filename
+	}
+	readError := func(err error) error {
+		if isDefault {
+			return fmt.Errorf("projectconfig: read %s: %w", Filename, err)
+		}
+		// The filesystem error already includes the selected path.
+		return fmt.Errorf("projectconfig: %w", err)
+	}
+
+	// Check the type before reading so links cannot bypass masking and other
+	// nonregular files (e.g. named pipes) aren't opened.
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && !required {
 			return defaultConfig(), nil
 		}
-		return Config{}, fmt.Errorf("projectconfig: read %s: %w", Filename, lstErr)
+		return Config{}, readError(err)
 	}
-	if linfo.Mode()&fs.ModeSymlink != 0 {
-		return Config{}, fmt.Errorf("projectconfig: %w", ErrConfigSymlink)
+	if info.Mode()&fs.ModeSymlink != 0 {
+		if isDefault {
+			return Config{}, fmt.Errorf("projectconfig: %w", ErrConfigSymlink)
+		}
+		return Config{}, fmt.Errorf("projectconfig: %s is a symlink; expected a regular file", path)
+	}
+	if !info.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("projectconfig: read %s: the project config must be a regular file", displayPath)
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return Config{}, fmt.Errorf("projectconfig: read %s: %w", Filename, err)
+		return Config{}, readError(err)
 	}
 
 	// Strict mode: unknown fields error out, surfacing typos.
@@ -219,7 +251,20 @@ func load(root string, required bool) (Config, error) {
 			// Empty, whitespace-only, or comment-only YAML: zero config.
 			return defaultConfig(), nil
 		}
-		return Config{}, fmt.Errorf("projectconfig: parse %s: %w", Filename, err)
+		return Config{}, fmt.Errorf("projectconfig: parse %s: %w", displayPath, err)
+	}
+
+	cfg, err := validateSchema(root, &schema)
+	if err != nil && !isDefault {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, err
+}
+
+func validateSchema(root string, schema *yamlSchema) (Config, error) {
+	image, err := config.NormalizeImage(schema.Image)
+	if err != nil {
+		return Config{}, fmt.Errorf("projectconfig: image: %w", err)
 	}
 
 	patterns, err := validatePatterns(schema.Exclude.Scan.Patterns)
@@ -287,6 +332,7 @@ func load(root string, required bool) (Config, error) {
 	}
 
 	return Config{
+		Image: image,
 		Excludes: Excludes{
 			Files: files, Dirs: dirs, Patterns: patterns, SkipDirs: skipDirs, Warnings: warnings,
 			DeclaredPaths: dedupSorted(append(cleanedFiles, cleanedDirs...)),
